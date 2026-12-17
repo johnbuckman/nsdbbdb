@@ -290,13 +290,15 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     if (str == NULL) {
         str = "";
     }
-    if (!strstr(str, "nolock")) {
 #ifdef LMDB
+    if (strstr(str, "nolock") != NULL) {
         dbEnvFlags |= MDB_NOLOCK;
-#else
-        dbEnvFlags |= DB_INIT_LOCK;
-#endif
     }
+#else
+    if (strstr(str, "nolock") == NULL) {
+        dbEnvFlags |= DB_INIT_LOCK;
+    }
+#endif
     if (strstr(str, "nolog") != NULL) {
 #ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'nolog'");

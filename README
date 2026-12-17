@@ -98,7 +98,7 @@ Sample Configuration for LMDB
 
         ns_param home        /tmp
         ns_param delimiter   "\n"
-        ns_param envflags    "nolock"
+        ns_param envflags    ""
         ns_param debug        false
     }
 
@@ -107,7 +107,9 @@ Sample Configuration for LMDB
     home            - specifies home directory for DB environment
     delimiter       - key and data delimiter in PUT command, default is \n
     envflags        - flags for global DB environment:
-                            nolock       - do not do locking
+                            nolock       - open with MDB_NOLOCK: no locking by
+                                           LMDB; only safe when the application
+                                           serialises all access itself
     debug           - displays debugging message sin the log
 
 
