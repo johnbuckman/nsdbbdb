@@ -409,6 +409,13 @@ static int DbOpenDb(Ns_DbHandle *handle)
 
     Ns_Log(BdbDebug, "DbOpenDb '%s'", dbName);
 
+    if (dbEnv == NULL) {
+        /* The environment failed to open at startup: refuse instead of crashing. */
+        Ns_Log(Error, "nsdbbdb: %s environment is not open; cannot open '%s'",
+               dbName, handle->datasource);
+        return NS_ERROR;
+    }
+
 #ifdef LMDB
     /*
      * We need for everything in LMDB a transaction.
