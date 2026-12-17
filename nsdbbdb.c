@@ -129,6 +129,7 @@ static int DbDML(Ns_DbHandle *handle, char *sql);
 static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row);
 static int DbFlush(Ns_DbHandle *handle);
 static int DbCancel(Ns_DbHandle *handle);
+static void ResetStatement(Ns_DbHandle *handle, bool all);
 static int DbExec(Ns_DbHandle *handle, char *sql);
 static int DbResetHandle(Ns_DbHandle *handle);
 static int DbFree(Ns_DbHandle *handle);
@@ -172,6 +173,7 @@ typedef struct _dbConn {
     unsigned int data_flags;
 #endif
     int count;
+    bool explicitTxn;     /* txn was opened by BEGIN and survives until COMMIT/ABORT */
 } dbConn;
 
 static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr);
@@ -540,7 +542,8 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     dbConn    *conn = handle->connection;
     NS_DB_TXN *tempTxn;
 
-    DbCancel(handle);
+    /* Reset the previous statement, but keep a transaction opened by BEGIN. */
+    ResetStatement(handle, NS_FALSE);
 
     /*
      * Retrieve one matching record
@@ -661,6 +664,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             }
         }
         if (conn->status == 0) {
+            conn->explicitTxn = NS_TRUE;
             return NS_DML;
         }
         NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_begin");
@@ -674,6 +678,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             conn->status = NS_DB_ENV_TXN_COMMIT(conn->txn);
         }
         conn->txn = NULL;
+        conn->explicitTxn = NS_FALSE;
         if (conn->status == 0) {
             return NS_DML;
         }
@@ -688,6 +693,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             conn->status = NS_DB_ENV_TXN_ABORT(conn->txn);
         }
         conn->txn = NULL;
+        conn->explicitTxn = NS_FALSE;
         if (conn->status == 0) {
             return NS_DML;
         }
@@ -956,6 +962,17 @@ static int DbFree(Ns_DbHandle *handle)
 
 static int DbCancel(Ns_DbHandle *handle)
 {
+    ResetStatement(handle, NS_TRUE);
+    return NS_OK;
+}
+
+/*
+ * Close the cursor and end the statement's transaction. A transaction opened
+ * by BEGIN is kept unless "all" is true (handle flush, release or close),
+ * so a failed script never leaves the transaction (and its locks) behind.
+ */
+static void ResetStatement(Ns_DbHandle *handle, bool all)
+{
     dbConn *conn = handle->connection;
 
     if (conn->cursor != NULL) {
@@ -963,15 +980,17 @@ static int DbCancel(Ns_DbHandle *handle)
         NS_DB_DBI_CURSOR_CLOSE(conn->cursor);
         conn->cursor = NULL;
     }
-    if (conn->txn != NULL) {
+    if (conn->txn != NULL && conn->explicitTxn && !all) {
+        /* keep the BEGIN transaction */
+    } else if (conn->txn != NULL) {
         Ns_Log(BdbDebug, "... DbCancel aborts transaction %p", (void*)conn->txn);
         NS_DB_ENV_TXN_ABORT(conn->txn);
         conn->txn = NULL;
+        conn->explicitTxn = NS_FALSE;
     }
     DbFree(handle);
     handle->statement = NULL;
     handle->fetchingRows = NS_FALSE;
-    return NS_OK;
 }
 
 static int DbResetHandle(Ns_DbHandle *handle)
