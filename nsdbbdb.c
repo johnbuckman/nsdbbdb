@@ -383,7 +383,7 @@ static int DbOpenDb(Ns_DbHandle *handle)
     dbConn     *conn;
     const char *dbpath;
     int         rc;
-    NS_DBI      dbi;
+    NS_DBI      dbi = 0;
 #ifdef LMDB
     NS_DB_TXN  *txn;
 #else
@@ -410,7 +410,7 @@ static int DbOpenDb(Ns_DbHandle *handle)
         if (rc != 0) {
             mdb_txn_abort(txn);
         } else {
-            mdb_txn_commit(txn);
+            rc = mdb_txn_commit(txn);
         }
     }
 #else
