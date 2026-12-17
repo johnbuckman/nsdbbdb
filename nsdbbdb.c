@@ -105,6 +105,9 @@
 
 static const char *DbName(void);
 static const char *DbDbType(void);
+#if NS_VERSION_NUM >= 50000
+static Tcl_Obj *DbVersionInfo(Ns_DbHandle *handle);
+#endif
 static int DbServerInit(const char *hServer, char *hModule, char *hDriver);
 static int DbOpenDb(Ns_DbHandle *handle);
 static int DbCloseDb(Ns_DbHandle *handle);
@@ -139,6 +142,9 @@ static Ns_DbProc dbProcs[] = {
     {DbFn_Exec,        (ns_funcptr_t)DbExec},
     {DbFn_BindRow,     (ns_funcptr_t)DbBindRow},
     {DbFn_ResetHandle, (ns_funcptr_t)DbResetHandle},
+#if NS_VERSION_NUM >= 50000
+    {DbFn_Version,     (ns_funcptr_t)DbVersionInfo},
+#endif
     {0, NULL}
 };
 
@@ -185,6 +191,23 @@ static Ns_Mutex dbLock = NULL;
 NS_EXPORT int Ns_ModuleVersion = 1;
 NS_EXPORT NsDb_DriverInitProc Ns_DbDriverInit;
 
+#if defined(NS_MODULE_INFO_VERSION) && defined(NS_MODULE_TAG)
+NS_EXPORT Ns_ModuleInfoProc Ns_ModuleGetInfo;
+/*
+ * Provide module build and ABI information for runtime introspection.
+ */
+NS_EXPORT void
+Ns_ModuleGetInfo(Ns_ModuleInfo *infoPtr)
+{
+    Ns_ModuleInfoInit(infoPtr, NS_MODULE_INFO_VERSION,
+                      NS_MODULE_NAME,
+                      MODULE_VERSION,
+                      NS_MODULE_TAG,
+                      "db-driver",
+                      1u);
+}
+#endif
+
 NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
 {
     int         rc;
@@ -197,7 +220,12 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     }
 
     Ns_Log(Notice, "loading module %s version %s using %s",
-           hModule, MODULE_VERSION,
+           hModule,
+#ifdef NS_MODULE_TAG
+           MODULE_VERSION " (" NS_MODULE_TAG ")",
+#else
+           MODULE_VERSION,
+#endif
 #ifdef LMDB
            mdb_version(NULL, NULL, NULL)
 #else
@@ -372,6 +400,46 @@ static const char *DbDbType(void)
 {
     return dbName;
 }
+
+#if NS_VERSION_NUM >= 50000
+/*
+ *----------------------------------------------------------------------
+ *
+ * DbVersionInfo --
+ *
+ *      Return the runtime library version for LMDB or Berkeley DB.
+ *      Both are embedded engines, so client and server versions agree.
+ *
+ * Results:
+ *      A new Tcl dictionary containing clientversion and serverversion,
+ *      encoded as major * 1000000 + minor * 1000 + patch.
+ *
+ * Side effects:
+ *      Allocates the dictionary and its entries.
+ *
+ *----------------------------------------------------------------------
+ */
+static Tcl_Obj *
+DbVersionInfo(Ns_DbHandle *UNUSED(handle))
+{
+    Tcl_Obj *dictObj = Tcl_NewDictObj();
+    int      major, minor, patch, version;
+
+#ifdef LMDB
+    (void)mdb_version(&major, &minor, &patch);
+#else
+    (void)db_version(&major, &minor, &patch);
+#endif
+    version = major * 1000000 + minor * 1000 + patch;
+    Tcl_DictObjPut(NULL, dictObj,
+                  Tcl_NewStringObj("clientversion", 13),
+                  Tcl_NewIntObj(version));
+    Tcl_DictObjPut(NULL, dictObj,
+                  Tcl_NewStringObj("serverversion", 13),
+                  Tcl_NewIntObj(version));
+    return dictObj;
+}
+#endif
 
 /*
  * Does both the SQLAllocConnect AND the SQLConnect

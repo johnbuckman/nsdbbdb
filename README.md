@@ -20,6 +20,11 @@ Use `DBINCLUDE` and `DBLIB` to specify the include and library directories.
 The module uses NaviServer's standard `Makefile.module`; set `NAVISERVER`
 if NaviServer is installed somewhere other than `/usr/local/ns`.
 
+`make install` also installs this README under `pages/doc/nsdblmdb/README.md`
+for the LMDB build, or `pages/doc/nsdbbdb/README.md` for the Berkeley DB build,
+relative to the NaviServer installation. Use `make install-module-docs` to
+install only the documentation, with the same build options.
+
 ### LMDB
 
 Build with LMDB (producing `nsdblmdb.so`):

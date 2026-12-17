@@ -1,3 +1,5 @@
+.DEFAULT_GOAL := all
+
 ifndef NAVISERVER
     NAVISERVER  = /usr/local/ns
 endif
@@ -6,10 +8,12 @@ endif
 # Use of Berkeley DB vs. LMDB (Lightning Memory-Mapped Database Manager)
 #
 ifdef LMDB
+    MODNAME = nsdblmdb
     CFLAGS  += -DLMDB=1
     MODLIBS += -llmdb
     MOD      =  nsdblmdb.so
 else
+    MODNAME = nsdbbdb
     MODLIBS += -ldb
     MOD      =  nsdbbdb.so
 endif
