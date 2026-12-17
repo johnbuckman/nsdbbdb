@@ -1,6 +1,6 @@
 # LMDB and Berkeley DB database driver for NaviServer
 
-Release 0.3
+Release 0.4
 
 This module provides embedded key/value storage for NaviServer, with support
 for LMDB (Lightning Memory-Mapped Database) and Berkeley DB. Applications
@@ -129,8 +129,10 @@ The driver provides the following commands.
 
 ### Bind variables
 
-On NaviServer builds with the shared bind API, `GET`, `PUT[/flags]`, and
-`DEL` accept scalar text via `-bindvars`, `-binddict`, or `-bindset`.
+Starting with release 0.4, on NaviServer builds with the shared bind API,
+`GET`, `PUT[/flags]`, and `DEL` accept scalar text via `-bindvars`,
+`-binddict`, or `-bindset`. To check the active driver, use
+`ns_db bindinfo $db -types` and look for `scalar` in the result.
 With one of those options, write each key or value as a separate,
 whitespace-delimited operand. Each operand can be a whole `:name`
 placeholder or a bare literal consisting of ASCII letters, digits,
