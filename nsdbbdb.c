@@ -635,6 +635,13 @@ static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr)
     return rc;
 }
 
+/*
+ * Commit a temporary transaction if the operation succeeded, otherwise
+ * abort it. A failed commit is stored in conn->status, so callers report
+ * it through their usual error path (TRUNCATE, PUT and DEL return
+ * NS_ERROR with the LMDB error). Transactions opened by BEGIN are left
+ * for COMMIT or ABORT.
+ */
 static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
 {
     if (likely(conn->txn == NULL)) {
@@ -948,13 +955,10 @@ static int DbExec(Ns_DbHandle *handle, char *query)
 
     if (strncasecmp(query, "TRUNCATE", 8) == 0) {
 #ifdef LMDB
-        int rc;
-        NS_DB_TXN  *txn;
-
-        rc = mdb_txn_begin(dbEnv, NULL, 0, &txn);
-        if (rc == 0) {
-            conn->status = mdb_drop(txn, conn->dbi, 0);
-            mdb_txn_commit(txn);
+        conn->status = GetTempTxn(conn, &tempTxn);
+        if (conn->status == 0) {
+            conn->status = mdb_drop(tempTxn, conn->dbi, 0);
+            CleanTempTxn(conn, tempTxn);
         }
 #else
         u_int32_t count;
