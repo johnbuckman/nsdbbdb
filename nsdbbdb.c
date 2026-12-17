@@ -171,6 +171,8 @@ typedef struct _dbConn {
 #ifdef LMDB
     unsigned int key_flags;
     unsigned int data_flags;
+    NS_DB_TXN *rtxn;      /* idle (reset) read-only txn, renewed by the next read */
+    bool       txnRdonly; /* conn->txn is a read-only txn */
 #endif
     int count;
     bool explicitTxn;     /* txn was opened by BEGIN and survives until COMMIT/ABORT */
@@ -488,6 +490,12 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
+#ifdef LMDB
+    if (conn->rtxn != NULL) {
+        mdb_txn_abort(conn->rtxn);
+        conn->rtxn = NULL;
+    }
+#endif
     NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
     ns_free(conn);
     handle->connection = 0;
@@ -533,9 +541,25 @@ static int GetReadTxn(dbConn *conn, NS_DB_TXN **txnPtr)
 {
     int rc = 0;
     if (conn->txn == NULL) {
-        rc = mdb_txn_begin(dbEnv, NULL, MDB_RDONLY, &conn->txn);
-        if (rc != 0) {
-            conn->txn = NULL;
+        if (conn->rtxn != NULL) {
+            /* reuse the handle's reset read txn (and its reader slot) */
+            rc = mdb_txn_renew(conn->rtxn);
+            if (rc == 0) {
+                conn->txn = conn->rtxn;
+            } else {
+                mdb_txn_abort(conn->rtxn);
+            }
+            conn->rtxn = NULL;
+        }
+        if (conn->txn == NULL) {
+            rc = mdb_txn_begin(dbEnv, NULL, MDB_RDONLY, &conn->txn);
+            if (rc != 0) {
+                conn->txn = NULL;
+            }
+        }
+        if (conn->txn != NULL) {
+            rc = 0;
+            conn->txnRdonly = NS_TRUE;
         }
     }
     *txnPtr = conn->txn;
@@ -1022,8 +1046,19 @@ static void ResetStatement(Ns_DbHandle *handle, bool all)
     if (conn->txn != NULL && conn->explicitTxn && !all) {
         /* keep the BEGIN transaction */
     } else if (conn->txn != NULL) {
+#ifdef LMDB
+        if (conn->txnRdonly && conn->rtxn == NULL) {
+            /* keep it for the next read: mdb_txn_renew is cheaper than begin */
+            mdb_txn_reset(conn->txn);
+            conn->rtxn = conn->txn;
+        } else {
+            NS_DB_ENV_TXN_ABORT(conn->txn);
+        }
+        conn->txnRdonly = NS_FALSE;
+#else
         Ns_Log(BdbDebug, "... DbCancel aborts transaction %p", (void*)conn->txn);
         NS_DB_ENV_TXN_ABORT(conn->txn);
+#endif
         conn->txn = NULL;
         conn->explicitTxn = NS_FALSE;
     }
