@@ -194,6 +194,11 @@ static unsigned int dbPageSize = 0;
 static unsigned int dbCacheSize = 0;
 static bool dbSync = NS_TRUE;
 #endif
+#ifdef LMDB
+static Tcl_WideInt dbMapSize = 0;   /* "mapsize", bytes */
+static int dbMaxReaders = 0;        /* "maxreaders", 0: LMDB default */
+static int dbMaxDbs = 0;            /* "maxdbs", 0: LMDB default */
+#endif
 static Tcl_HashTable dbTable;
 static Ns_Mutex dbLock = NULL;
 
@@ -248,6 +253,12 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
         Ns_DStringPrintf(&ds, "%s/db", Ns_InfoHomePath());
     }
     dbHome = ns_strdup(ds.string);
+#ifdef LMDB
+    dbMapSize = Ns_ConfigMemUnitRange(configPath, "mapsize", NULL, (Tcl_WideInt)1024*1024*1024,
+                                      (Tcl_WideInt)1024*1024, (Tcl_WideInt)1 << 40);
+    Ns_ConfigGetInt(configPath, "maxreaders", &dbMaxReaders);
+    Ns_ConfigGetInt(configPath, "maxdbs", &dbMaxDbs);
+#endif
 #ifndef LMDB
     Ns_ConfigGetInt(configPath, "pagesize", (int *)&dbPageSize);
     Ns_ConfigGetInt(configPath, "cachesize", (int *)&dbCacheSize);
@@ -338,6 +349,17 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
 #endif
 
     mkdir(dbHome, 0777);
+#ifdef LMDB
+    if (dbMapSize > 0) {
+        mdb_env_set_mapsize(dbEnv, (size_t)dbMapSize);
+    }
+    if (dbMaxReaders > 0) {
+        mdb_env_set_maxreaders(dbEnv, (unsigned int)dbMaxReaders);
+    }
+    if (dbMaxDbs > 0) {
+        mdb_env_set_maxdbs(dbEnv, (MDB_dbi)dbMaxDbs);
+    }
+#endif
 
     if ((rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags)) != 0) {
         NS_DB_ENV_ERR(dbEnv, rc, "environment open");
