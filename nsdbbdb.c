@@ -95,6 +95,7 @@
 # define NS_DB_VAL_FLAGS(d)               (d).flags
 #endif
 
+#include <ctype.h>
 #include <sys/stat.h>
 
 #define DB_SELECT       1
@@ -121,6 +122,9 @@ static int DbResetHandle(Ns_DbHandle *handle);
 static int DbFree(Ns_DbHandle *handle);
 static void DbShutdown(void *arg);
 static Ns_Set *DbBindRow(Ns_DbHandle *handle);
+#ifdef NS_DB_BIND_ABI
+static Ns_DbBindExecProc DbBindExec;
+#endif
 
 static Ns_TclTraceProc DbInterpInit;
 static Ns_LogSeverity BdbDebug;    /* Severity at which to log verbose debugging. */
@@ -140,6 +144,9 @@ static Ns_DbProc dbProcs[] = {
     {DbFn_Flush,       (ns_funcptr_t)DbFlush},
     {DbFn_Cancel,      (ns_funcptr_t)DbCancel},
     {DbFn_Exec,        (ns_funcptr_t)DbExec},
+#ifdef NS_DB_BIND_ABI
+    {DbFn_Bind,        (ns_funcptr_t)DbBindExec},
+#endif
     {DbFn_BindRow,     (ns_funcptr_t)DbBindRow},
     {DbFn_ResetHandle, (ns_funcptr_t)DbResetHandle},
 #if NS_VERSION_NUM >= 50000
@@ -158,6 +165,7 @@ typedef struct _dbConn {
     NS_DB_VAL key;
     NS_DB_VAL data;
 #ifdef LMDB
+    void *getResult;      /* owned copy when a temporary GET transaction ends */
     unsigned int key_flags;
     unsigned int data_flags;
 #endif
@@ -577,7 +585,7 @@ static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
 {
     if (likely(conn->txn == NULL)) {
         if (likely(conn->status == 0)) {
-            mdb_txn_commit(txn);
+            conn->status = mdb_txn_commit(txn);
         } else {
             mdb_txn_abort(txn);
         }
@@ -595,6 +603,241 @@ static void CleanTempTxn(dbConn *UNUSED(conn), NS_DB_TXN *UNUSED(txn))
 }
 #endif
 
+/*
+ * Execute a point lookup. The key is needed only during this call.
+ * Copy an LMDB value before closing a temporary transaction so that a
+ * later getrow can still read it.
+ */
+static int
+DbGet(Ns_DbHandle *handle, char *key)
+{
+    dbConn    *conn = handle->connection;
+    NS_DB_VAL  dbKey = {0};
+    NS_DB_TXN *txn = NULL;
+
+    conn->cmd = DB_GET;
+    NS_DB_VAL_DATA(dbKey) = key;
+    NS_DB_VAL_SIZE(dbKey) = (NS_DB_SIZE_T)(strlen(key) + 1u);
+    memset(&conn->data, 0, sizeof(conn->data));
+#ifndef LMDB
+    NS_DB_VAL_FLAGS(conn->data) = NS_DB_DBT_MALLOC;
+#endif
+    conn->status = GetTempTxn(conn, &txn);
+    if (conn->status == 0) {
+        conn->status = NS_DB_DBI_GET(txn, conn->dbi, &dbKey, &conn->data);
+#ifdef LMDB
+        if (conn->status == 0 && conn->txn == NULL) {
+            size_t length = NS_DB_VAL_SIZE(conn->data);
+
+            conn->getResult = ns_malloc(MAX(length, 1u));
+            memcpy(conn->getResult, NS_DB_VAL_DATA(conn->data), length);
+            NS_DB_VAL_DATA(conn->data) = conn->getResult;
+        }
+#endif
+        CleanTempTxn(conn, txn);
+    }
+
+    if (conn->status == 0 || conn->status == NS_DB_NOTFOUND) {
+        handle->fetchingRows = NS_TRUE;
+        return NS_ROWS;
+    }
+    NS_DB_ERR0(conn->dbi, conn->status, "DB->get");
+    Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+    return NS_ERROR;
+}
+
+/*
+ * Write an already parsed key/value pair. A NULL data argument means
+ * DEL; an empty string is still a value for PUT. Neither input escapes
+ * this call or goes back through the command parser.
+ */
+static int
+DbWrite(Ns_DbHandle *handle, char *key, char *data, unsigned int flags)
+{
+    dbConn    *conn = handle->connection;
+    NS_DB_VAL  dbKey = {0}, dbData = {0};
+
+    conn->cmd = data != NULL ? DB_UPDATE : DB_DELETE;
+    NS_DB_VAL_DATA(dbKey) = key;
+    NS_DB_VAL_SIZE(dbKey) = (NS_DB_SIZE_T)(strlen(key) + 1u);
+    if (data != NULL) {
+        NS_DB_VAL_DATA(dbData) = data;
+        NS_DB_VAL_SIZE(dbData) = (NS_DB_SIZE_T)(strlen(data) + 1u);
+    }
+
+#ifdef LMDB
+    {
+        NS_DB_TXN *txn;
+
+        conn->status = GetTempTxn(conn, &txn);
+        if (conn->status == 0) {
+            conn->status = data != NULL
+                ? mdb_put(txn, conn->dbi, &dbKey, &dbData, flags)
+                : mdb_del(txn, conn->dbi, &dbKey, NULL);
+            CleanTempTxn(conn, txn);
+        }
+    }
+#else
+    conn->status = data != NULL
+        ? conn->dbi->put(conn->dbi, NULL, &dbKey, &dbData, flags)
+        : conn->dbi->del(conn->dbi, NULL, &dbKey, 0u);
+#endif
+    if (conn->status == 0) {
+        return NS_DML;
+    }
+    NS_DB_ERR0(conn->dbi, conn->status, data != NULL ? "DB->put" : "DB->del");
+    Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+    return NS_ERROR;
+}
+
+#ifdef NS_DB_BIND_ABI
+/*
+ * Resolve a complete placeholder or copy a bare literal. Convert Tcl
+ * values to the same external encoding used for the command text.
+ */
+static int
+DbBindOperand(Tcl_Interp *interp, const char *token, TCL_SIZE_T length,
+              TCL_SIZE_T count, Tcl_Obj *const *names, Tcl_Obj *const *values,
+              Tcl_DString *operand)
+{
+    if (token[0] == ':') {
+        TCL_SIZE_T i;
+
+        for (i = 0; i < count; ++i) {
+            TCL_SIZE_T  nameLength;
+            const char *name = Tcl_GetStringFromObj(names[i], &nameLength);
+
+            if (nameLength == length && memcmp(token, name, (size_t)length) == 0) {
+                break;
+            }
+        }
+        if (i == count || values[i] == NULL) {
+            Tcl_SetObjResult(interp, Tcl_NewStringObj(
+                                 "expected a whole-operand placeholder with a non-NULL value",
+                                 TCL_INDEX_NONE));
+            return TCL_ERROR;
+        } else {
+            Tcl_Encoding encoding = Tcl_GetEncoding(interp, NULL);
+            TCL_SIZE_T   textLength;
+            const char  *text = Tcl_GetStringFromObj(values[i], &textLength);
+
+            if (encoding == NULL) {
+                return TCL_ERROR;
+            }
+            Tcl_UtfToExternalDString(encoding, text, textLength, operand);
+            Tcl_FreeEncoding(encoding);
+            if (memchr(operand->string, '\0', (size_t)operand->length) != NULL) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj(
+                                     "key and value text must not contain NUL", TCL_INDEX_NONE));
+                return TCL_ERROR;
+            }
+        }
+
+    } else {
+        for (TCL_SIZE_T i = 0; i < length; ++i) {
+            const unsigned char c = (unsigned char)token[i];
+
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                  || (c >= '0' && c <= '9') || c == '_' || c == '.'
+                  || c == '+' || c == '-')
+                || (c == '-' && i > 0 && token[i - 1] == '-')) {
+                Tcl_SetObjResult(interp, Tcl_NewStringObj(
+                                     "use a placeholder for a key or value with special characters",
+                                     TCL_INDEX_NONE));
+                return TCL_ERROR;
+            }
+        }
+        Tcl_DStringAppend(operand, token, length);
+    }
+#ifndef LMDB
+    if ((uintmax_t)operand->length >= UINT32_MAX) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("key or value is too large", TCL_INDEX_NONE));
+        return TCL_ERROR;
+    }
+#endif
+    return TCL_OK;
+}
+
+/*
+ * Parse the bind forms of GET, PUT[/flags], and DEL. Having a bind source
+ * selects this grammar even if the command contains only bare literals.
+ */
+static int
+DbBindExec(Tcl_Interp *interp, Ns_DbHandle *handle, const char *statement,
+           TCL_SIZE_T count, Tcl_Obj *const *names, Tcl_Obj *const *values)
+{
+    const char   *tokens[3], *p = statement;
+    TCL_SIZE_T    lengths[3];
+    size_t        nargs = 0u;
+    unsigned int  flags = 0u;
+    int           command, status = NS_ERROR;
+    Tcl_DString   key, data;
+
+    for (;;) {
+        while (isspace((unsigned char)*p)) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (nargs == 3u) {
+            goto usage;
+        }
+        tokens[nargs] = p;
+        while (*p != '\0' && !isspace((unsigned char)*p)) {
+            ++p;
+        }
+        lengths[nargs] = (TCL_SIZE_T)(p - tokens[nargs]);
+        ++nargs;
+    }
+
+    if (nargs == 2u && lengths[0] == 3 && strncasecmp(tokens[0], "GET", 3u) == 0) {
+        command = DB_GET;
+    } else if (nargs == 2u && lengths[0] == 3 && strncasecmp(tokens[0], "DEL", 3u) == 0) {
+        command = DB_DELETE;
+    } else if (nargs == 3u && lengths[0] >= 3 && strncasecmp(tokens[0], "PUT", 3u) == 0) {
+        command = DB_UPDATE;
+        if (lengths[0] != 3) {
+            if (lengths[0] < 5 || tokens[0][3] != '/') {
+                goto usage;
+            }
+            for (TCL_SIZE_T i = 4; i < lengths[0]; ++i) {
+                switch (tokens[0][i]) {
+                case 'a': flags |= NS_DB_APPEND; break;
+                case 'd': flags |= NS_DB_NODUPDATA; break;
+                case 'o': flags |= NS_DB_NOOVERWRITE; break;
+                default: goto usage;
+                }
+            }
+        }
+    } else {
+        goto usage;
+    }
+
+    Tcl_DStringInit(&key);
+    Tcl_DStringInit(&data);
+    if (DbBindOperand(interp, tokens[1], lengths[1], count, names, values, &key) == TCL_OK
+        && (command != DB_UPDATE
+            || DbBindOperand(interp, tokens[2], lengths[2], count, names, values, &data) == TCL_OK)) {
+        ResetStatement(handle, NS_FALSE);
+        if (command == DB_GET) {
+            status = DbGet(handle, key.string);
+        } else {
+            status = DbWrite(handle, key.string, command == DB_UPDATE ? data.string : NULL, flags);
+        }
+    }
+    Tcl_DStringFree(&data);
+    Tcl_DStringFree(&key);
+    return status;
+
+ usage:
+    Tcl_SetObjResult(interp, Tcl_NewStringObj(
+                         "expected GET key, DEL key, or PUT[/flags] key value with bindings",
+                         TCL_INDEX_NONE));
+    return NS_ERROR;
+}
+#endif
+
 static int DbExec(Ns_DbHandle *handle, char *query)
 {
     dbConn    *conn = handle->connection;
@@ -607,30 +850,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
      * Retrieve one matching record
      */
     if (strncasecmp(query, "GET ", 4) == 0) {
-        conn->cmd = DB_GET;
-        NS_DB_VAL_DATA(conn->key) = query + 4;
-        NS_DB_VAL_SIZE(conn->key) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->key))) + 1;
-#ifndef LMDB
-        /*
-         * LMDB: The memory pointed to by the returned values is owned by the
-         * database, no need to free.
-         */
-        NS_DB_VAL_FLAGS(conn->data) = NS_DB_DBT_MALLOC;
-#endif
-        conn->status = GetTempTxn(conn, &tempTxn);
-        conn->status = NS_DB_DBI_GET(tempTxn, conn->dbi, &conn->key, &conn->data);
-        switch (conn->status) {
-        case 0:
-        case NS_DB_NOTFOUND:
-            handle->fetchingRows = NS_TRUE;
-            CleanTempTxn(conn, tempTxn);
-            return NS_ROWS;
-        default:
-            NS_DB_ERR0(conn->dbi, conn->status, "DB->get");
-            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-            CleanTempTxn(conn, tempTxn);
-            return NS_ERROR;
-        }
+        return DbGet(handle, query + 4);
     }
 
     /*
@@ -765,6 +985,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         unsigned int  flags = 0;
         const size_t  delimiterLength = strlen(dbDelimiter);
         char         *key, *separator, separatorChar;
+        int           status;
 
         if (query[3] == '/') {
             char *ptr;
@@ -790,52 +1011,15 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             return NS_ERROR;
         }
 
-        conn->cmd = DB_UPDATE;
         separatorChar = *separator;
         *separator = '\0';
-        NS_DB_VAL_DATA(conn->key) = key;
-        NS_DB_VAL_SIZE(conn->key) = (NS_DB_SIZE_T)(separator - key) + 1u;
-        NS_DB_VAL_DATA(conn->data) = separator + delimiterLength;
-        NS_DB_VAL_SIZE(conn->data) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->data))) + 1u;
-#ifdef LMDB
-        conn->status = GetTempTxn(conn, &tempTxn);
-        if (conn->status == 0) {
-            conn->status = mdb_put(tempTxn, conn->dbi, &conn->key, &conn->data, flags);
-            CleanTempTxn(conn, tempTxn);
-        }
-#else
-        conn->status = conn->dbi->put(conn->dbi, 0, &conn->key, &conn->data, flags);
-#endif
+        status = DbWrite(handle, key, separator + delimiterLength, flags);
         *separator = separatorChar;
-        if (conn->status == 0) {
-            return NS_DML;
-        }
-        // Report error situation
-        NS_DB_ERR0(conn->dbi, conn->status, "DB->put");
-        Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-        return NS_ERROR;
+        return status;
     }
 
     if (strncasecmp(query, "DEL ", 4) == 0) {
-        conn->cmd = DB_DELETE;
-        NS_DB_VAL_DATA(conn->key) = query + 4;
-        NS_DB_VAL_SIZE(conn->key) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->key))) + 1;
-#ifdef LMDB
-        conn->status = GetTempTxn(conn, &tempTxn);
-        if (conn->status == 0) {
-            conn->status = mdb_del(tempTxn, conn->dbi, &conn->key, &conn->data);
-            CleanTempTxn(conn, tempTxn);
-        }
-#else
-        conn->status = conn->dbi->del(conn->dbi, 0, &conn->key, 0);
-#endif
-        if (conn->status == 0) {
-            return NS_DML;
-        }
-        // Report error situation
-        NS_DB_ERR0(conn->dbi, conn->status, "DB->del");
-        Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-        return NS_ERROR;
+        return DbWrite(handle, query + 4, NULL, 0u);
     }
 
     /*
@@ -906,9 +1090,7 @@ static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row)
     int rc = 0;
     dbConn *conn = handle->connection;
 
-    Ns_Log(BdbDebug, "getrow: %d: %d: %s %s",
-           conn->cmd, conn->status, (char *) NS_DB_VAL_DATA(conn->key),
-           (char *)NS_DB_VAL_DATA(conn->data));
+    Ns_Log(BdbDebug, "getrow: cmd %d status %d", conn->cmd, conn->status);
 
     if (handle->fetchingRows == 0) {
         Ns_Log(Error, "getrow nsdbbdb(%s):  No rows waiting to fetch.", handle->datasource);
@@ -984,7 +1166,11 @@ static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row)
 
 static int DbFlush(Ns_DbHandle *handle)
 {
-    DbCancel(handle);
+    /*
+     * The core flushes the result after a bound one-row query. Discard
+     * statement state here; DbResetHandle still rolls back on pool return.
+     */
+    ResetStatement(handle, NS_FALSE);
 #ifndef LMDB
     if (dbSync) {
         dbConn *conn = handle->connection;
@@ -1006,6 +1192,8 @@ static int DbFree(Ns_DbHandle *handle)
     dbConn *conn = handle->connection;
 
 #ifdef LMDB
+    ns_free(conn->getResult);
+    conn->getResult = NULL;
     NS_DB_VAL_FLAGS(conn->key) = 0u;
     NS_DB_VAL_FLAGS(conn->data) = 0u;
 #else
@@ -1017,9 +1205,9 @@ static int DbFree(Ns_DbHandle *handle)
         Ns_Log(BdbDebug, "... free data %p flags %8x", (void*)NS_DB_VAL_DATA(conn->data), NS_DB_VAL_FLAGS(conn->data));
         ns_free(NS_DB_VAL_DATA(conn->data));
     }
+#endif
     memset(&conn->key, 0, sizeof(NS_DB_VAL));
     memset(&conn->data, 0, sizeof(NS_DB_VAL));
-#endif
     return NS_OK;
 }
 
@@ -1031,7 +1219,7 @@ static int DbCancel(Ns_DbHandle *handle)
 
 /*
  * Close the cursor and end the statement's transaction. A transaction opened
- * by BEGIN is kept unless "all" is true (handle flush, release or close),
+ * by BEGIN is kept unless "all" is true (handle reset, release or close),
  * so a failed script never leaves the transaction (and its locks) behind.
  */
 static void ResetStatement(Ns_DbHandle *handle, bool all)

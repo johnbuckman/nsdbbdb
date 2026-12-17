@@ -127,6 +127,31 @@ ns_section  ns/db/pool/bdb {
 
 The driver provides the following commands.
 
+### Bind variables
+
+On NaviServer builds with the shared bind API, `GET`, `PUT[/flags]`, and
+`DEL` accept scalar text via `-bindvars`, `-binddict`, or `-bindset`.
+With one of those options, write each key or value as a separate,
+whitespace-delimited operand. Each operand can be a whole `:name`
+placeholder or a bare literal consisting of ASCII letters, digits,
+`_`, `.`, `+`, or `-` (with no consecutive hyphens). Bind values
+containing spaces, quotes, delimiters, or other special characters.
+
+```tcl
+set key 123
+set value [dict create name Alice age 25 local 1]
+ns_db dml $db -bindvars {PUT 123 :value}
+set row [ns_db 1row $db -bindvars {GET :key}]
+ns_db dml $db -bindvars {DEL :key}
+```
+
+The configured `delimiter` is used only for the legacy `PUT` syntax
+without binding options. With binding, the driver stores each operand
+as text using the same encoding and terminating NUL as legacy writes.
+Empty strings are supported; NULL, binary, and collection bindings are
+not supported. A dict is stored as a single value without interpreting
+its keys or contents.
+
 ### PUT
 
 ```text
@@ -218,6 +243,10 @@ BEGIN
 ```
 
 Starts a transaction.
+
+With LMDB, `ns_db flush` discards the current result while leaving an
+explicit transaction open. Use `ABORT` to roll it back explicitly.
+Returning the handle to the pool still rolls back uncommitted changes.
 
 Example:
 
