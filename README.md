@@ -123,9 +123,58 @@ ns_section  ns/db/pool/bdb {
 | `dbsync` | If true, every flush calls `db->sync` to flush pages to disk. |
 | `debug` | Displays debugging messages in the log. |
 
+## Using the driver with ns_db
+
+The syntax is `ns_db subcommand handle ?options? query`: the subcommand
+comes before the handle, for example `ns_db dml $db "PUT VA\nVirginia"`.
+The query is one of this driver's key/value commands, rather than SQL.
+
+| `ns_db` subcommand | Use with this driver |
+| --- | --- |
+| `dml` | Execute commands that do not return rows: `PUT`, `DEL`, `BEGIN`, `COMMIT`, `ABORT`, `TRUNCATE`, and Berkeley DB's `COMPACT`. |
+| `1row` | Execute `GET` when the key must exist; returns an `ns_set`, or raises an error if no row is returned. |
+| `0or1row` | Execute `GET` when the key may be absent; returns an `ns_set`, or an empty string when no row is returned. |
+| `select` / `getrow` | Execute `CURSOR` and iterate over its result set. `select` returns an `ns_set` reused by each `getrow` call. |
+| `exec` | Low-level execution; returns `NS_DML` or `NS_ROWS`. For row results, use `bindrow` and `getrow`; the higher-level read commands above do this for you. |
+| `flush` | Discard an unfinished result set. |
+| `gethandle` / `releasehandle` | Explicitly acquire a handle from a pool and return it afterward. |
+| `withhandle` | Acquire a handle for a Tcl script and return it automatically, including when the script raises an error. Requires a NaviServer build providing this subcommand. |
+
+`GET` returns the value in the `data` field. `CURSOR` returns the key and
+value as its first and second fields. Read or copy the results before releasing the handle. Free the
+independent `ns_set` returned by `1row` or `0or1row` when finished.
+
+### Scoped handle example
+
+On NaviServer builds providing `withhandle` and the shared bind API, this
+example stores and retrieves a value using the `lmdb` pool configured above.
+Use `-pool bdb` for the Berkeley DB configuration.
+
+```tcl
+set key "user:123"
+set value [dict create name Alice age 25 local 1]
+
+set storedValue [ns_db withhandle -pool lmdb db {
+    ns_db dml $db -bindvars {PUT :key :value}
+    set row [ns_db 1row $db -bindvars {GET :key}]
+    try {
+        ns_set get $row data
+    } finally {
+        ns_set free $row
+    }
+}]
+# storedValue contains the loaded dict.
+```
+
+`withhandle` manages the handle lifetime; it does not begin or commit a
+transaction. Finish explicit transactions and consume results inside its body.
+For older NaviServer builds, use `gethandle` and `releasehandle` with Tcl
+`try`/`finally` for cleanup.
+
 ## Query language
 
-The driver provides the following commands.
+The driver provides the following commands. The examples below assume `$db`
+is a checked-out handle, such as the handle inside a `withhandle` body.
 
 ### Bind variables
 
@@ -181,10 +230,10 @@ The `PUT/flags` form accepts any combination of these flags:
 Example:
 
 ```tcl
-ns_db $db exec "PUT VA\nVirginia"
-ns_db $db exec "PUT VT\nVermont"
-ns_db $db exec "PUT NY\nNew York"
-ns_db $db exec "PUT/a NY\nNew York City"
+ns_db dml $db "PUT VA\nVirginia"
+ns_db dml $db "PUT VT\nVermont"
+ns_db dml $db "PUT NY\nNew York"
+ns_db dml $db "PUT/a NY\nNew York City"
 ```
 
 ### DEL
@@ -198,7 +247,7 @@ Deletes a key/data pair.
 Example:
 
 ```tcl
-ns_db $db exec "DEL NY"
+ns_db dml $db "DEL NY"
 ```
 
 ### GET
@@ -212,8 +261,14 @@ Retrieves data for the specified key.
 Example:
 
 ```tcl
-set query [ns_db 0or1row $db "GET VA"]
-set result [ns_set value $query 0]
+set row [ns_db 0or1row $db "GET VA"]
+if {$row ne ""} {
+    try {
+        set result [ns_set get $row data]
+    } finally {
+        ns_set free $row
+    }
+}
 ```
 
 ### CURSOR
@@ -253,7 +308,7 @@ Returning the handle to the pool still rolls back uncommitted changes.
 Example:
 
 ```tcl
-ns_db $db exec "BEGIN"
+ns_db dml $db "BEGIN"
 ```
 
 ### COMMIT
@@ -267,7 +322,7 @@ Commits a transaction.
 Example:
 
 ```tcl
-ns_db $db exec "COMMIT"
+ns_db dml $db "COMMIT"
 ```
 
 ### ABORT
@@ -281,7 +336,7 @@ Aborts a transaction.
 Example:
 
 ```tcl
-ns_db $db exec "ABORT"
+ns_db dml $db "ABORT"
 ```
 
 ### COMPACT
@@ -290,12 +345,13 @@ ns_db $db exec "ABORT"
 COMPACT
 ```
 
-Compacts B-tree and Recno access method databases.
+Compacts Berkeley DB B-tree and Recno access method databases. LMDB does not
+implement this command; it logs a warning and performs no compaction.
 
 Example:
 
 ```tcl
-ns_db $db exec "COMPACT"
+ns_db dml $db "COMPACT"
 ```
 
 ### TRUNCATE
@@ -309,7 +365,7 @@ Empties the database.
 Example:
 
 ```tcl
-ns_db $db exec "TRUNCATE"
+ns_db dml $db "TRUNCATE"
 ```
 
 ## Debugging
