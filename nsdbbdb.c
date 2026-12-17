@@ -763,10 +763,13 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     if (strncasecmp(query, "PUT ", 4) == 0
         || strncasecmp(query, "PUT/", 4) == 0) {
         unsigned int  flags = 0;
-        char         *ptr, orig = 0;
+        const size_t  delimiterLength = strlen(dbDelimiter);
+        char         *key, *separator, separatorChar;
 
         if (query[3] == '/') {
-            for (ptr = query + 3; *ptr && *ptr != ' '; ptr++) {
+            char *ptr;
+
+            for (ptr = query + 4; *ptr && *ptr != ' '; ptr++) {
                 if (*ptr == 'a') {
                     flags |= NS_DB_APPEND;
                 } else
@@ -777,18 +780,23 @@ static int DbExec(Ns_DbHandle *handle, char *query)
                     flags |= NS_DB_NOOVERWRITE;
                 }
             }
-            NS_DB_VAL_DATA(conn->key) = ptr + 1;
+            key = *ptr == ' ' ? ptr + 1 : NULL;
         } else {
-            NS_DB_VAL_DATA(conn->key) = query + 4;
+            key = query + 4;
         }
+        separator = key != NULL && delimiterLength != 0u ? strstr(key, dbDelimiter) : NULL;
+        if (separator == NULL) {
+            Ns_DbSetException(handle, "NSDB", "PUT requires a key and value separated by the configured delimiter");
+            return NS_ERROR;
+        }
+
         conn->cmd = DB_UPDATE;
-        if ((ptr = strstr(NS_DB_VAL_DATA(conn->key), dbDelimiter))) {
-            orig = *ptr;
-            *ptr = 0;
-            NS_DB_VAL_DATA(conn->data) = ptr + 1;
-            NS_DB_VAL_SIZE(conn->data) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->data))) + 1;
-        }
-        NS_DB_VAL_SIZE(conn->key) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->key))) + 1;
+        separatorChar = *separator;
+        *separator = '\0';
+        NS_DB_VAL_DATA(conn->key) = key;
+        NS_DB_VAL_SIZE(conn->key) = (NS_DB_SIZE_T)(separator - key) + 1u;
+        NS_DB_VAL_DATA(conn->data) = separator + delimiterLength;
+        NS_DB_VAL_SIZE(conn->data) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->data))) + 1u;
 #ifdef LMDB
         conn->status = GetTempTxn(conn, &tempTxn);
         if (conn->status == 0) {
@@ -798,10 +806,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
 #else
         conn->status = conn->dbi->put(conn->dbi, 0, &conn->key, &conn->data, flags);
 #endif
-        // Restore original delimiter
-        if (orig != 0) {
-            *ptr = orig;
-        }
+        *separator = separatorChar;
         if (conn->status == 0) {
             return NS_DML;
         }
