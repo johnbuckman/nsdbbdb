@@ -653,10 +653,14 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     }
 
     if (strncasecmp(query, "BEGIN", 5) == 0) {
+        conn->status = 0;
         if (conn->txn == NULL) {
             conn->status = NS_DB_ENV_TXN_BEGIN(dbEnv, &conn->txn);
+            if (conn->status != 0) {
+                conn->txn = NULL;
+            }
         }
-        if (conn->status != 0) {
+        if (conn->status == 0) {
             return NS_DML;
         }
         NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_begin");
@@ -665,11 +669,12 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     }
 
     if (strncasecmp(query, "COMMIT", 6) == 0) {
+        conn->status = 0;
         if (conn->txn != NULL) {
             conn->status = NS_DB_ENV_TXN_COMMIT(conn->txn);
         }
-        conn->txn = 0;
-        if (conn->status != 0) {
+        conn->txn = NULL;
+        if (conn->status == 0) {
             return NS_DML;
         }
         NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_commit");
@@ -678,14 +683,15 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     }
 
     if (strncasecmp(query, "ABORT", 5) == 0) {
+        conn->status = 0;
         if (conn->txn != NULL) {
             conn->status = NS_DB_ENV_TXN_ABORT(conn->txn);
         }
         conn->txn = NULL;
-        if (conn->status != 0) {
+        if (conn->status == 0) {
             return NS_DML;
         }
-        NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_commit");
+        NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_abort");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
     }
