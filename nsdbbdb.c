@@ -788,7 +788,8 @@ static int DbOpenDb(Ns_DbHandle *handle)
     handle->connection = conn;
     Ns_MutexLock(&dbLock);
     Tcl_CreateHashEntry(&dbTable, (void *)handle, &isNew);
-    Ns_Log(BdbDebug, "DbOpen: %p, open handles=%d", (void*)conn, dbTable.numEntries);
+    Ns_Log(BdbDebug, "DbOpen: %p, open handles=%" PRITcl_Size,
+           (void*)conn, (TCL_SIZE_T)dbTable.numEntries);
     Ns_MutexUnlock(&dbLock);
     return NS_OK;
 }
@@ -809,7 +810,8 @@ static int DbCloseDb(Ns_DbHandle *handle)
     if (hPtr != NULL) {
         Tcl_DeleteHashEntry(hPtr);
     }
-    Ns_Log(BdbDebug, "DbClose: %p, open handles=%d", (void*)conn, dbTable.numEntries);
+    Ns_Log(BdbDebug, "DbClose: %p, open handles=%" PRITcl_Size,
+           (void*)conn, (TCL_SIZE_T)dbTable.numEntries);
     Ns_MutexUnlock(&dbLock);
     return NS_OK;
 }
@@ -982,8 +984,7 @@ DbBindOperand(Tcl_Interp *interp, const char *token, TCL_SIZE_T length,
             Tcl_UtfToExternalDString(encoding, text, textLength, operand);
             Tcl_FreeEncoding(encoding);
             if (memchr(operand->string, '\0', (size_t)operand->length) != NULL) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                                     "key and value text must not contain NUL", TCL_INDEX_NONE));
+                Tcl_SetObjResult(interp, Tcl_NewStringObj("key and value text must not contain NUL", TCL_INDEX_NONE));
                 return TCL_ERROR;
             }
         }
@@ -996,9 +997,9 @@ DbBindOperand(Tcl_Interp *interp, const char *token, TCL_SIZE_T length,
                   || (c >= '0' && c <= '9') || c == '_' || c == '.'
                   || c == '+' || c == '-')
                 || (c == '-' && i > 0 && token[i - 1] == '-')) {
-                Tcl_SetObjResult(interp, Tcl_NewStringObj(
-                                     "use a placeholder for a key or value with special characters",
-                                     TCL_INDEX_NONE));
+                Tcl_SetObjResult(interp,
+                                 Tcl_NewStringObj("use a placeholder for a key or value with special characters",
+                                                  TCL_INDEX_NONE));
                 return TCL_ERROR;
             }
         }
