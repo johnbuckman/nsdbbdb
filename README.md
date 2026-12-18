@@ -1,6 +1,6 @@
 # LMDB and Berkeley DB database driver for NaviServer
 
-Release 0.4
+Release 0.5
 
 This module provides embedded key/value storage for NaviServer, with support
 for LMDB (Lightning Memory-Mapped Database) and Berkeley DB. Applications
@@ -80,16 +80,22 @@ ns_section  ns/db/pool/lmdb {
 }
 ```
 
-The pool's `datasource` selects an LMDB environment directory. Pools using
-different directories have separate data. Pools pointing to the same directory
-share one open environment and its unnamed database.
+Starting with release 0.5, the pool's `datasource` selects an LMDB
+environment directory. Pools using different directories have separate data.
+Pools pointing to the same directory share one open environment and its
+unnamed database.
 
-Driver options in `ns/db/driver/<driver-name>` apply to each environment. For
-each omitted option, the driver checks the legacy `ns/db/pool/<driver-name>`
-section. An empty `datasource` uses the configured `home`, or
-`$homedir/db` if no home is set. When upgrading a pool that used an arbitrary
-placeholder for `datasource`, set it to the old environment directory or use
-an empty value to retain the `home` fallback.
+Set `mapsize` in `ns/db/driver/<driver-name>` to provide the default for
+each environment. For each omitted driver option, the driver checks the
+legacy `ns/db/pool/<driver-name>` section.
+
+### Upgrading an existing LMDB pool
+
+If the pool used a placeholder for `datasource`, set it to the existing
+environment directory or use `datasource ""` to keep using `home`. With
+an empty `datasource` and no configured `home`, the driver uses
+`$homedir/db`. When a nonempty `datasource` and `home` resolve to
+different directories, the driver logs both paths and uses `datasource`.
 
 | Parameter | Description |
 | --- | --- |
