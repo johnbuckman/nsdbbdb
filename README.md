@@ -75,7 +75,7 @@ ns_section  ns/db/pools {
 
 ns_section  ns/db/pool/lmdb {
     ns_param driver      lmdb
-    ns_param datasource  /var/lib/naviserver/lmdb
+    ns_param datasource  example
     ns_param connections 1
 }
 ```
@@ -83,7 +83,11 @@ ns_section  ns/db/pool/lmdb {
 Starting with release 0.5, the pool's `datasource` selects an LMDB
 environment directory. Pools using different directories have separate data.
 Pools pointing to the same directory share one open environment and its
-unnamed database.
+unnamed database. A relative `datasource` such as `example` opens
+`$homedir/data/lmdb/example`. The driver creates the standard data
+directory and the environment directory when needed. Create any
+intermediate subdirectories for a nested relative path. An absolute
+`datasource` selects the directory directly.
 
 Set `mapsize` in `ns/db/driver/<driver-name>` to provide the default for
 each environment. For each omitted driver option, the driver checks the
@@ -96,6 +100,9 @@ environment directory or use `datasource ""` to keep using `home`. With
 an empty `datasource` and no configured `home`, the driver uses
 `$homedir/db`. When a nonempty `datasource` and `home` resolve to
 different directories, the driver logs both paths and uses `datasource`.
+If a previous version resolved a relative `datasource` directly under
+`$homedir`, use the absolute path to that directory to keep its data in
+place.
 
 | Parameter | Description |
 | --- | --- |

@@ -183,6 +183,7 @@ typedef struct {
 
 static int OpenLmdbEnvironment(const char *path, LmdbEnvironment *environment);
 static char *ResolveLmdbDirectory(const char *path, char *resolved);
+static Ns_ReturnCode PrepareLmdbDirectory(const char *datasource, char *resolved);
 static LmdbEnvironment *GetLmdbEnvironment(const char *datasource);
 
 static const char *dbName = "LMDB";
@@ -519,6 +520,55 @@ ResolveLmdbDirectory(const char *path, char *resolved)
 /*
  *----------------------------------------------------------------------
  *
+ * PrepareLmdbDirectory --
+ *
+ *      Resolve relative datasources under the standard LMDB data directory.
+ *      An empty datasource uses the existing home fallback.
+ *
+ * Results:
+ *      NS_OK on success or NS_ERROR on failure.
+ *
+ * Side effects:
+ *      Creates the standard data directory and the environment directory
+ *      if needed. Writes the resolved path to resolved.
+ *
+ *----------------------------------------------------------------------
+ */
+static Ns_ReturnCode
+PrepareLmdbDirectory(const char *datasource, char *resolved)
+{
+    const char   *path = datasource;
+    Tcl_DString   buffer;
+    Ns_ReturnCode result = NS_ERROR;
+
+    Tcl_DStringInit(&buffer);
+    if (*datasource == '\0') {
+        path = dbHome;
+    } else if (!Ns_PathIsAbsolute(datasource)) {
+        if (Ns_RequireDirectory(Ns_HomePath(&buffer, "data", NS_SENTINEL)) != NS_OK
+            || Ns_RequireDirectory(Ns_MakePath(&buffer, "lmdb", NS_SENTINEL)) != NS_OK) {
+            Tcl_DStringFree(&buffer);
+            return NS_ERROR;
+        }
+        path = Ns_MakePath(&buffer, datasource, NS_SENTINEL);
+    }
+
+    if (mkdir(path, 0777) != 0 && errno != EEXIST) {
+        Ns_Log(Error, "nsdblmdb: creating directory '%s': %s", path, strerror(errno));
+    } else if (ResolveLmdbDirectory(path, resolved) == NULL) {
+        Ns_Log(Error, "nsdblmdb: resolving directory '%s': %s", path, strerror(errno));
+    } else {
+        result = NS_OK;
+    }
+
+    Tcl_DStringFree(&buffer);
+    return result;
+}
+
+
+/*
+ *----------------------------------------------------------------------
+ *
  * GetLmdbEnvironment --
  *
  *      Reuse the LMDB environment for a directory across all pools and
@@ -537,18 +587,11 @@ static LmdbEnvironment *
 GetLmdbEnvironment(const char *datasource)
 {
     LmdbEnvironment *environment = NULL;
-    const char      *path = *datasource == '\0' ? dbHome : datasource;
     Tcl_HashEntry   *entry;
     char             resolved[PATH_MAX];
     int              isNew;
 
-    if (mkdir(path, 0777) != 0 && errno != EEXIST) {
-        Ns_Log(Error, "nsdblmdb: creating directory '%s': %s", path, strerror(errno));
-        return NULL;
-    }
-
-    if (ResolveLmdbDirectory(path, resolved) == NULL) {
-        Ns_Log(Error, "nsdblmdb: resolving directory '%s': %s", path, strerror(errno));
+    if (PrepareLmdbDirectory(datasource, resolved) != NS_OK) {
         return NULL;
     }
 
