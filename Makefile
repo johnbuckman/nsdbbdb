@@ -37,6 +37,20 @@ MODLIBS  += -lnsdb
 
 include  $(NAVISERVER)/include/Makefile.module
 
+#
+# Regression tests (LMDB build): start nsd from NAVISERVER with the freshly
+# built driver.
+#
+TCLSH_PROG ?= tclsh
+
+.PHONY: test
+test: all
+ifdef LMDB
+	$(TCLSH_PROG) tests/lmdb-named.tcl $(NAVISERVER)/bin/nsd ./$(MOD)
+else
+	@echo "the regression tests need the LMDB build: make test LMDB=1 ..."
+endif
+
 .PHONY: help
 help:
 	@printf '%s\n' \
@@ -45,6 +59,7 @@ help:
 	    '  install              Install the driver and README.md into NAVISERVER' \
 	    '  install-module-docs  Install README.md only' \
 	    '  clean                Remove build artifacts' \
+	    '  test                 Run the regression tests (LMDB build)' \
 	    '  help                 Show this help' \
 	    '' \
 	    'Build options:' \

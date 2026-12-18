@@ -54,6 +54,13 @@ to `year.release.build`, making 18.1.x the successor to 6.2.x (also called
 The example above does not establish compatibility of this driver with 18.1;
 that version should be tested before deployment.
 
+Run the regression tests (LMDB build; they start `nsd` from `NAVISERVER`
+with the freshly built driver):
+
+```sh
+make test LMDB=1 DBINCLUDE=/opt/local/include DBLIB=/opt/local/lib/
+```
+
 ## Sample configuration for LMDB
 
 ```tcl
@@ -91,9 +98,55 @@ currently opens one LMDB environment per process.
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
 | `mapsize` | Maximum size of the environment's memory map. Defaults to `1GB` of virtual address space. The file grows as data is added. Use `0` for the LMDB library default. |
 | `maxreaders` | Maximum concurrent readers. An omitted or zero value uses the LMDB default. |
-| `maxdbs` | Maximum named databases. An omitted or zero value uses the LMDB default. |
+| `maxdbs` | Maximum named databases. An omitted or zero value uses the LMDB default. This only reserves capacity; it does not change which database a pool opens (see `nameddatabases`). |
+| `nameddatabases` | Defaults to `false`. When `true`, each pool's `datasource` names its own database in the environment; see [Named databases](#named-databases-lmdb). Read only from `ns/db/driver/<driver-name>`. |
 | `envflags` | Locking is enabled by default. `nolock` disables it and requires the application to provide its own concurrency control. |
 | `debug` | Displays debugging messages in the log. |
+
+### Named databases (LMDB)
+
+By default every pool that selects the driver shares the environment's
+unnamed database, and a pool's `datasource` is ignored (with a warning). To
+give each pool its own database, opt in at the driver level:
+
+```tcl
+ns_section  ns/db/driver/lmdb {
+    ns_param home            /var/lib/naviserver/lmdb
+    ns_param maxdbs          4
+    ns_param nameddatabases  true
+}
+
+ns_section  ns/db/pools {
+    ns_param ip2country "IP to country"
+    ns_param geo        "Geo lookups"
+}
+
+ns_section  ns/db/pool/ip2country {
+    ns_param driver      lmdb
+    ns_param datasource  btree:ip2country
+}
+
+ns_section  ns/db/pool/geo {
+    ns_param driver      lmdb
+    ns_param datasource  geo
+}
+```
+
+The `btree:` prefix is optional. Each named database is created on first
+open. With `nameddatabases` enabled:
+
+- `maxdbs` must be positive and at least the number of named databases;
+  otherwise the driver fails to load.
+- Every pool that selects the driver must name a database in its
+  `datasource`. A pool with an empty datasource (or just `btree:`) cannot
+  open a handle; there is no fallback to the unnamed database. LMDB keeps
+  the named databases' descriptors in the unnamed database, so using it
+  directly (a `TRUNCATE`, for example) would destroy them.
+- Enabling it does **not** migrate existing data. Records written before
+  stay in the unnamed database, where no pool can reach them; copy or
+  rebuild them into the named databases before switching an existing
+  environment over. A database name that is already a key in the unnamed
+  database cannot be opened (`MDB_INCOMPATIBLE`).
 
 ## Sample configuration for Berkeley DB
 

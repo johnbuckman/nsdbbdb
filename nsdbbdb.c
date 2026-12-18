@@ -193,6 +193,9 @@ static unsigned int dbPageSize = 0;
 static unsigned int dbCacheSize = 0;
 static bool dbSync = NS_TRUE;
 #endif
+#ifdef LMDB
+static bool dbNamedDbs = NS_FALSE;  /* "nameddatabases": one named database per pool */
+#endif
 static Tcl_HashTable dbTable;
 static Ns_Mutex dbLock = NULL;
 
@@ -386,7 +389,21 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
         int maxDbs = Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxdbs"),
                                        "maxdbs", 0, 0, INT_MAX);
 
-        if (mapSize > 0) {
+        /*
+         * Named databases are an explicit opt-in in the driver section.
+         * "maxdbs" alone only reserves capacity and never changes which
+         * database a pool opens.
+         */
+        if (configPath != NULL && *configPath != '\0') {
+            dbNamedDbs = Ns_ConfigBool(configPath, "nameddatabases", NS_FALSE);
+        }
+        if (dbNamedDbs && maxDbs <= 0) {
+            Ns_Log(Error, "nsdbbdb: %s: nameddatabases requires a positive maxdbs",
+                   configPath);
+            envOperation = "nameddatabases";
+            rc = EINVAL;
+        }
+        if (rc == 0 && mapSize > 0) {
             envOperation = "mdb_env_set_mapsize";
             rc = mdb_env_set_mapsize(dbEnv, (size_t)mapSize);
         }
@@ -536,7 +553,30 @@ static int DbOpenDb(Ns_DbHandle *handle)
      */
     rc = mdb_txn_begin(dbEnv, NULL, 0, &txn);
     if (rc == 0) {
-        rc = mdb_dbi_open(txn, NULL, 0, &dbi);
+        /*
+         * With nameddatabases enabled, the datasource names the pool's own
+         * database ("btree:" prefix optional), created on first open. A
+         * pool without a name is refused: there is no fallback to the
+         * unnamed database, which holds the named databases' descriptors.
+         * Otherwise every pool shares the unnamed database.
+         */
+        const char  *name = NULL;
+        unsigned int flags = 0u;
+
+        if (dbNamedDbs) {
+            name = handle->datasource != NULL ? handle->datasource : "";
+            if (strncmp(name, "btree:", 6) == 0) {
+                name += 6;
+            }
+            if (*name == '\0') {
+                Ns_Log(Error, "nsdbbdb: pool '%s': nameddatabases is enabled,"
+                       " but the datasource names no database", handle->poolname);
+                mdb_txn_abort(txn);
+                return NS_ERROR;
+            }
+            flags = MDB_CREATE;
+        }
+        rc = mdb_dbi_open(txn, name, flags, &dbi);
         if (rc != 0) {
             mdb_txn_abort(txn);
         } else {
@@ -547,13 +587,23 @@ static int DbOpenDb(Ns_DbHandle *handle)
     rc = db_create(&dbi, dbEnv, 0);
 #endif
     if (rc != 0) {
+#ifdef LMDB
+        NS_DB_ENV_ERR(dbEnv, rc, "open database");
+#else
         NS_DB_ENV_ERR(dbEnv, rc, "db_create");
+#endif
         return NS_ERROR;
     }
 
     dbpath = handle->datasource;
 #ifdef LMDB
-    Ns_Log(Warning, "nsdbbdb: ignoring '%s'", dbpath);
+    if (dbNamedDbs) {
+        Ns_Log(Notice, "nsdbbdb: pool '%s': LMDB named database '%s'", handle->poolname, dbpath);
+    } else if (dbpath != NULL && *dbpath != '\0') {
+        Ns_Log(Warning, "nsdbbdb: pool '%s': ignoring datasource '%s'"
+               " (set nameddatabases in ns/db/driver/%s to use named databases)",
+               handle->poolname, dbpath, handle->driver);
+    }
 #else
     if (strncmp(dbpath, "btree:", 6) == 0) {
         dbpath += 6;
@@ -600,7 +650,13 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
+#ifndef LMDB
+    /*
+     * An LMDB dbi is shared by every handle of the environment that opened
+     * the same database; closing it here would break the other handles.
+     */
     NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
+#endif
     ns_free(conn);
     handle->connection = 0;
     Ns_MutexLock(&dbLock);
