@@ -256,7 +256,7 @@ DriverConfigSection(const char *driverPath, const char *legacyPath, const char *
 NS_EXPORT Ns_ReturnCode
 Ns_DbDriverInit(const char *driverName, const char *configPath)
 {
-    const char *str, *legacyPath;
+    const char *str, *legacyPath, *envFlagsPath;
     Tcl_DString ds;
 #ifndef LMDB
     int rc;
@@ -352,13 +352,18 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
     /*
      *  Environment flags
      */
-    str = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "envflags"), "envflags");
+    envFlagsPath = DriverConfigSection(configPath, legacyPath, "envflags");
+    str = Ns_ConfigGetValue(envFlagsPath, "envflags");
     if (str == NULL) {
         str = "";
     }
 #ifdef LMDB
     if (strstr(str, "nolock") != NULL) {
         dbEnvFlags |= MDB_NOLOCK;
+        if (envFlagsPath == legacyPath) {
+            Ns_Log(Warning, "nsdblmdb: envflags in legacy section '%s': 'nolock' now disables LMDB locking; "
+                   "remove 'nolock' to keep locking enabled as in older versions", legacyPath);
+        }
     }
 #else
     if (strstr(str, "nolock") == NULL) {

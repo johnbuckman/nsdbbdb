@@ -104,6 +104,12 @@ If a previous version resolved a relative `datasource` directly under
 `$homedir`, use the absolute path to that directory to keep its data in
 place.
 
+If you copied `envflags "nolock"` from the old LMDB example, remove
+`nolock` to keep locking enabled. Older versions enabled locking with
+that setting because the flag was inverted. The driver now disables
+locking when `nolock` is set and logs a startup warning if it reads
+the setting from the legacy pool section.
+
 | Parameter | Description |
 | --- | --- |
 | `datasource` | Pool's LMDB environment directory. |
