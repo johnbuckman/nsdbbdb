@@ -62,7 +62,6 @@ ns_section  ns/db/drivers {
 }
 
 ns_section  ns/db/driver/lmdb {
-    ns_param home        /var/lib/naviserver/lmdb
     ns_param delimiter   "\n"
     ns_param mapsize     1GB
     ns_param maxreaders  126
@@ -76,18 +75,26 @@ ns_section  ns/db/pools {
 
 ns_section  ns/db/pool/lmdb {
     ns_param driver      lmdb
+    ns_param datasource  /var/lib/naviserver/lmdb
     ns_param connections 1
 }
 ```
 
-Pools that select the same driver share its LMDB environment. Environment
-settings belong in `ns/db/driver/<driver-name>`. For each omitted setting,
-the driver checks the legacy `ns/db/pool/<driver-name>` section. The module
-currently opens one LMDB environment per process.
+The pool's `datasource` selects an LMDB environment directory. Pools using
+different directories have separate data. Pools pointing to the same directory
+share one open environment and its unnamed database.
+
+Driver options in `ns/db/driver/<driver-name>` apply to each environment. For
+each omitted option, the driver checks the legacy `ns/db/pool/<driver-name>`
+section. An empty `datasource` uses the configured `home`, or
+`$homedir/db` if no home is set. When upgrading a pool that used an arbitrary
+placeholder for `datasource`, set it to the old environment directory or use
+an empty value to retain the `home` fallback.
 
 | Parameter | Description |
 | --- | --- |
-| `home` | Home directory for the database environment. |
+| `datasource` | Pool's LMDB environment directory. |
+| `home` | Fallback environment directory for pools with an empty `datasource`. |
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
 | `mapsize` | Maximum size of the environment's memory map. Defaults to `1GB` of virtual address space. The file grows as data is added. Use `0` for the LMDB library default. |
 | `maxreaders` | Maximum concurrent readers. An omitted or zero value uses the LMDB default. |

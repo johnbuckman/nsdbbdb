@@ -39,13 +39,9 @@
 # define NS_DB_NEXT        MDB_NEXT
 # define NS_DB_DBT_REALLOC 0x10000000
 # define NS_DB_DBT_MALLOC  0x20000000
-# define NS_DB_ENV_CREATE(dbEnv)         mdb_env_create(dbEnv)
-# define NS_DB_ENV_OPEN(dbEnv,dbHome,dbEnvFlags) mdb_env_open((dbEnv), (dbHome), (dbEnvFlags), 0664)
-# define NS_DB_ENV_CLOSE(dbEnv)          mdb_env_close((dbEnv))
 # define NS_DB_ENV_TXN_BEGIN(dbEnv,txn)  mdb_txn_begin((dbEnv), NULL, 0, (txn))
 # define NS_DB_ENV_TXN_COMMIT(txn)       mdb_txn_commit((txn))
 # define NS_DB_ENV_TXN_ABORT(txn)        (mdb_txn_abort((txn)),0)
-# define NS_DB_DBI_CLOSE(dbEnv,dbi)      mdb_close((dbEnv), (dbi))
 # define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) mdb_cursor_open((txn), (dbi), (c))
 # define NS_DB_DBI_CURSOR_CLOSE(c)       mdb_cursor_close((c))
 # define NS_DB_DBI_GET(txn,dbi,key,data) mdb_get((txn),(dbi), (key), (data))
@@ -81,7 +77,6 @@
 # define NS_DB_ENV_TXN_BEGIN(dbEnv,txn)   (dbEnv)->txn_begin((dbEnv), NULL, (txn), 0)
 # define NS_DB_ENV_TXN_COMMIT(txn)        (txn)->commit((txn), 0)
 # define NS_DB_ENV_TXN_ABORT(txn)         (txn)->abort((txn))
-# define NS_DB_DBI_CLOSE(dbEnv,dbi)       (dbi)->close((dbi),0)
 # define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), DB_READ_UNCOMMITTED)
 # define NS_DB_DBI_CURSOR_CLOSE(c)        (c)->c_close((c))
 # define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), DB_READ_UNCOMMITTED)
@@ -159,6 +154,7 @@ typedef struct _dbConn {
     struct _dbConn *next;
     int cmd;
     int status;
+    NS_DB_ENV *env;
     NS_DBI dbi;
     NS_DB_TXN *txn;
     NS_DB_CURSOR *cursor;
@@ -177,13 +173,27 @@ static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr);
 static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn);
 
 static const char *dbHome = NULL;
-static NS_DB_ENV *dbEnv = NULL;
 static const char *dbDelimiter = "\n";
 static bool dbDebug = NS_FALSE;
 #ifdef LMDB
+typedef struct {
+    MDB_env *env;
+    MDB_dbi dbi;
+} LmdbEnvironment;
+
+static int OpenLmdbEnvironment(const char *path, LmdbEnvironment *environment);
+static char *ResolveLmdbDirectory(const char *path, char *resolved);
+static LmdbEnvironment *GetLmdbEnvironment(const char *datasource);
+
 static const char *dbName = "LMDB";
 static unsigned int dbEnvFlags = 0;
+static size_t lmdbMapSize;
+static unsigned int lmdbMaxReaders;
+static MDB_dbi lmdbMaxDbs;
+static bool lmdbHomeConfigured;
+static Tcl_HashTable lmdbEnvironments;
 #else
+static NS_DB_ENV *dbEnv = NULL;
 static const char *dbName = "BerkeleyDB";
 static unsigned int dbDbFlags = DB_READ_UNCOMMITTED;
 static unsigned int dbEnvFlags = DB_CREATE | DB_THREAD | DB_INIT_MPOOL | DB_READ_UNCOMMITTED;
@@ -245,11 +255,13 @@ DriverConfigSection(const char *driverPath, const char *legacyPath, const char *
 NS_EXPORT Ns_ReturnCode
 Ns_DbDriverInit(const char *driverName, const char *configPath)
 {
-    int         rc;
-    const char *str, *legacyPath, *envOperation = "environment open";
+    const char *str, *legacyPath;
     Tcl_DString ds;
+#ifndef LMDB
+    int rc;
+#endif
 
-    if (dbEnv != NULL) {
+    if (dbHome != NULL) {
         Ns_Log(Error, "nsdbbdb: db_env has already been initialized");
         return NS_ERROR;
     }
@@ -277,11 +289,13 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
         return NS_ERROR;
     }
 
+#ifndef LMDB
     rc = NS_DB_ENV_CREATE(&dbEnv);
     if (rc != 0) {
         Ns_Log(Error, "nsdbbdb: db_env_create: %s", NS_DB_STRERR(rc));
         return NS_ERROR;
     }
+#endif
 
     Tcl_DStringInit(&ds);
     legacyPath = Ns_ConfigGetPath(0, 0, "db", "pool", driverName, (char *)0L);
@@ -292,6 +306,9 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
     if ((dbHome = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "home"), "home"))) {
         Tcl_DStringAppend(&ds, dbHome, TCL_INDEX_NONE);
     }
+#ifdef LMDB
+    lmdbHomeConfigured = ds.length != 0;
+#endif
     if (ds.length == 0) {
         Ns_DStringPrintf(&ds, "%s/db", Ns_InfoHomePath());
     }
@@ -379,26 +396,15 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
 #ifdef LMDB
     {
         Tcl_WideInt maxMapSize = sizeof(size_t) > 4u ? LLONG_MAX : (Tcl_WideInt)UINT32_MAX;
-        Tcl_WideInt mapSize = Ns_ConfigMemUnitRange(DriverConfigSection(configPath, legacyPath, "mapsize"),
-                                                   "mapsize", "1GB", (Tcl_WideInt)1 << 30, 0, maxMapSize);
-        int maxReaders = Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxreaders"),
-                                           "maxreaders", 0, 0, INT_MAX);
-        int maxDbs = Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxdbs"),
-                                       "maxdbs", 0, 0, INT_MAX);
 
-        if (mapSize > 0) {
-            envOperation = "mdb_env_set_mapsize";
-            rc = mdb_env_set_mapsize(dbEnv, (size_t)mapSize);
-        }
-        if (rc == 0 && maxReaders > 0) {
-            envOperation = "mdb_env_set_maxreaders";
-            rc = mdb_env_set_maxreaders(dbEnv, (unsigned int)maxReaders);
-        }
-        if (rc == 0 && maxDbs > 0) {
-            envOperation = "mdb_env_set_maxdbs";
-            rc = mdb_env_set_maxdbs(dbEnv, (MDB_dbi)maxDbs);
-        }
+        lmdbMapSize = (size_t)Ns_ConfigMemUnitRange(DriverConfigSection(configPath, legacyPath, "mapsize"),
+                                                   "mapsize", "1GB", (Tcl_WideInt)1 << 30, 0, maxMapSize);
+        lmdbMaxReaders = (unsigned int)Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxreaders"),
+                                                       "maxreaders", 0, 0, INT_MAX);
+        lmdbMaxDbs = (MDB_dbi)Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxdbs"),
+                                              "maxdbs", 0, 0, INT_MAX);
     }
+    Tcl_InitHashTable(&lmdbEnvironments, TCL_STRING_KEYS);
 #else
     if (dbCacheSize) {
         dbEnv->set_cachesize(dbEnv, 0, dbCacheSize, 0);
@@ -407,26 +413,176 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
     dbEnv->set_errpfx(dbEnv, "nsdbbdb");
     dbEnv->set_errcall(dbEnv, DbError);
     dbEnv->set_alloc(dbEnv, ns_malloc, ns_realloc, ns_free);
-#endif
 
-    if (rc == 0) {
-        envOperation = "environment open";
-        mkdir(dbHome, 0777);
-        rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags);
-    }
+    mkdir(dbHome, 0777);
+    rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags);
     if (rc != 0) {
-        NS_DB_ENV_ERR(dbEnv, rc, envOperation);
+        NS_DB_ENV_ERR(dbEnv, rc, "environment open");
         NS_DB_ENV_CLOSE(dbEnv);
         Tcl_DStringFree(&ds);
+        ns_free((void *)dbHome);
+        dbHome = NULL;
         dbEnv = NULL;
         return NS_ERROR;
     }
+#endif
 
     Ns_RegisterAtExit(DbShutdown, 0);
-    //Ns_Log(Notice, "%s/%s: Home=%s, Cache=%ud, Flags=%x", dbName, hModule, dbHome, dbCacheSize, dbEnvFlags);
     Tcl_DStringFree(&ds);
     return NS_OK;
 }
+
+
+#ifdef LMDB
+/*
+ *----------------------------------------------------------------------
+ *
+ * OpenLmdbEnvironment --
+ *
+ *      Apply the driver defaults to a new environment and open its
+ *      unnamed database.
+ *
+ * Results:
+ *      LMDB status code.
+ *
+ * Side effects:
+ *      Creates or opens LMDB files. Closes the environment on error.
+ *
+ *----------------------------------------------------------------------
+ */
+static int
+OpenLmdbEnvironment(const char *path, LmdbEnvironment *environment)
+{
+    MDB_env *env = NULL;
+    MDB_txn *txn;
+    int      rc;
+
+    rc = mdb_env_create(&env);
+    if (rc == 0 && lmdbMapSize != 0u) {
+        rc = mdb_env_set_mapsize(env, lmdbMapSize);
+    }
+    if (rc == 0 && lmdbMaxReaders != 0u) {
+        rc = mdb_env_set_maxreaders(env, lmdbMaxReaders);
+    }
+    if (rc == 0 && lmdbMaxDbs != 0u) {
+        rc = mdb_env_set_maxdbs(env, lmdbMaxDbs);
+    }
+    if (rc == 0) {
+        rc = mdb_env_open(env, path, dbEnvFlags, 0664);
+    }
+    if (rc == 0) {
+        rc = mdb_txn_begin(env, NULL, MDB_RDONLY, &txn);
+        if (rc == 0) {
+            rc = mdb_dbi_open(txn, NULL, 0, &environment->dbi);
+            if (rc == 0) {
+                rc = mdb_txn_commit(txn);
+            } else {
+                mdb_txn_abort(txn);
+            }
+        }
+    }
+    if (rc == 0) {
+        environment->env = env;
+    } else if (env != NULL) {
+        mdb_env_close(env);
+    }
+    return rc;
+}
+
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * ResolveLmdbDirectory --
+ *
+ *      Resolve a directory path for use as an environment key.
+ *
+ * Results:
+ *      The resolved path, or NULL on error.
+ *
+ * Side effects:
+ *      Writes to resolved, which must have room for PATH_MAX characters.
+ *
+ *----------------------------------------------------------------------
+ */
+static char *
+ResolveLmdbDirectory(const char *path, char *resolved)
+{
+#ifdef _WIN32
+    return _fullpath(resolved, path, PATH_MAX);
+#else
+    return realpath(path, resolved);
+#endif
+}
+
+
+/*
+ *----------------------------------------------------------------------
+ *
+ * GetLmdbEnvironment --
+ *
+ *      Reuse the LMDB environment for a directory across all pools and
+ *      handles. LMDB requires the files to be opened only once per process.
+ *
+ * Results:
+ *      Cached environment, or NULL on error.
+ *
+ * Side effects:
+ *      Creates the environment directory if needed. Retains successful
+ *      opens until shutdown.
+ *
+ *----------------------------------------------------------------------
+ */
+static LmdbEnvironment *
+GetLmdbEnvironment(const char *datasource)
+{
+    LmdbEnvironment *environment = NULL;
+    const char      *path = *datasource == '\0' ? dbHome : datasource;
+    Tcl_HashEntry   *entry;
+    char             resolved[PATH_MAX];
+    int              isNew;
+
+    if (mkdir(path, 0777) != 0 && errno != EEXIST) {
+        Ns_Log(Error, "nsdblmdb: creating directory '%s': %s", path, strerror(errno));
+        return NULL;
+    }
+
+    if (ResolveLmdbDirectory(path, resolved) == NULL) {
+        Ns_Log(Error, "nsdblmdb: resolving directory '%s': %s", path, strerror(errno));
+        return NULL;
+    }
+
+    Ns_MutexLock(&dbLock);
+    entry = Tcl_CreateHashEntry(&lmdbEnvironments, resolved, &isNew);
+    if (isNew != 0) {
+        LmdbEnvironment opened;
+        int rc = OpenLmdbEnvironment(resolved, &opened);
+
+        if (rc == 0) {
+            environment = ns_malloc(sizeof(*environment));
+            *environment = opened;
+            Tcl_SetHashValue(entry, environment);
+            if (lmdbHomeConfigured && *datasource != '\0') {
+                char resolvedHome[PATH_MAX];
+
+                if (ResolveLmdbDirectory(dbHome, resolvedHome) == NULL
+                    || strcmp(resolvedHome, resolved) != 0) {
+                    Ns_Log(Warning, "nsdblmdb: home '%s' differs from datasource '%s'; datasource takes precedence",
+                           dbHome, datasource);
+                }
+            }
+            Ns_Log(BdbDebug, "nsdblmdb: opened environment '%s'", resolved);
+        } else {
+            Tcl_DeleteHashEntry(entry);
+            Ns_Log(Error, "nsdblmdb: opening environment '%s': %s", resolved, mdb_strerror(rc));
+        }
+    } else {
+        environment = Tcl_GetHashValue(entry);
+    }
+    Ns_MutexUnlock(&dbLock);
+    return environment;
+}
+#endif
 
 
 static void DbShutdown(void *UNUSED(arg))
@@ -434,22 +590,31 @@ static void DbShutdown(void *UNUSED(arg))
     Tcl_HashEntry *hPtr;
     Tcl_HashSearch search;
 
-    hPtr = Tcl_FirstHashEntry(&dbTable, &search);
-    while (hPtr != NULL) {
-        dbConn *conn;
+    for (hPtr = Tcl_FirstHashEntry(&dbTable, &search); hPtr != NULL;
+         hPtr = Tcl_NextHashEntry(&search)) {
+        Ns_DbHandle *handle = (Ns_DbHandle *)Tcl_GetHashKey(&dbTable, hPtr);
 
-        conn = (dbConn *)Tcl_GetHashKey(&dbTable, hPtr);
-        if (conn->dbi != 0) {
-            Ns_Log(Notice, "DbShutdown: %p: closing %s", (void*)conn, dbHome);
-            NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
-        }
-        hPtr = Tcl_NextHashEntry(&search);
+        (void)DbCloseDb(handle);
     }
     Tcl_DeleteHashTable(&dbTable);
+
+#ifdef LMDB
+    for (hPtr = Tcl_FirstHashEntry(&lmdbEnvironments, &search); hPtr != NULL;
+         hPtr = Tcl_NextHashEntry(&search)) {
+        LmdbEnvironment *environment = Tcl_GetHashValue(hPtr);
+
+        mdb_env_close(environment->env);
+        ns_free(environment);
+    }
+    Tcl_DeleteHashTable(&lmdbEnvironments);
+#else
     if (dbEnv != NULL) {
         NS_DB_ENV_CLOSE(dbEnv);
+        dbEnv = NULL;
     }
-    dbEnv = 0;
+#endif
+    ns_free((void *)dbHome);
+    dbHome = NULL;
 }
 
 static const char *DbName(void)
@@ -511,50 +676,40 @@ DbVersionInfo(Ns_DbHandle *UNUSED(handle))
 static int DbOpenDb(Ns_DbHandle *handle)
 {
     dbConn     *conn;
-    const char *dbpath;
-    int         rc;
+    const char *dbpath = handle->datasource;
+    NS_DB_ENV  *env;
     NS_DBI      dbi = 0;
+    int         isNew;
 #ifdef LMDB
-    NS_DB_TXN  *txn;
+    LmdbEnvironment *environment;
 #else
+    int         rc;
     DBTYPE      dbtype = DB_BTREE;
 #endif
 
     Ns_Log(BdbDebug, "DbOpenDb '%s'", dbName);
 
-    if (dbEnv == NULL) {
-        /* The environment failed to open at startup: refuse instead of crashing. */
+#ifdef LMDB
+    environment = GetLmdbEnvironment(dbpath);
+    if (environment == NULL) {
+        return NS_ERROR;
+    }
+    env = environment->env;
+    dbi = environment->dbi;
+#else
+    env = dbEnv;
+    if (env == NULL) {
+        /* The environment failed to open at startup. */
         Ns_Log(Error, "nsdbbdb: %s environment is not open; cannot open '%s'",
-               dbName, handle->datasource);
+               dbName, dbpath);
         return NS_ERROR;
     }
-
-#ifdef LMDB
-    /*
-     * We need for everything in LMDB a transaction.
-     * On failure, abort it.
-     */
-    rc = mdb_txn_begin(dbEnv, NULL, 0, &txn);
-    if (rc == 0) {
-        rc = mdb_dbi_open(txn, NULL, 0, &dbi);
-        if (rc != 0) {
-            mdb_txn_abort(txn);
-        } else {
-            rc = mdb_txn_commit(txn);
-        }
-    }
-#else
-    rc = db_create(&dbi, dbEnv, 0);
-#endif
+    rc = db_create(&dbi, env, 0);
     if (rc != 0) {
-        NS_DB_ENV_ERR(dbEnv, rc, "db_create");
+        NS_DB_ENV_ERR(env, rc, "db_create");
         return NS_ERROR;
     }
 
-    dbpath = handle->datasource;
-#ifdef LMDB
-    Ns_Log(Warning, "nsdbbdb: ignoring '%s'", dbpath);
-#else
     if (strncmp(dbpath, "btree:", 6) == 0) {
         dbpath += 6;
         dbtype = DB_BTREE;
@@ -585,10 +740,11 @@ static int DbOpenDb(Ns_DbHandle *handle)
      * Finally, allocating the connection data.
      */
     conn = ns_calloc(1, sizeof(dbConn));
+    conn->env = env;
     conn->dbi = dbi;
     handle->connection = conn;
     Ns_MutexLock(&dbLock);
-    Tcl_CreateHashEntry(&dbTable, (void *) conn, &rc);
+    Tcl_CreateHashEntry(&dbTable, (void *)handle, &isNew);
     Ns_Log(BdbDebug, "DbOpen: %p, open handles=%d", (void*)conn, dbTable.numEntries);
     Ns_MutexUnlock(&dbLock);
     return NS_OK;
@@ -600,11 +756,13 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
-    NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
+#ifndef LMDB
+    conn->dbi->close(conn->dbi, 0);
+#endif
     ns_free(conn);
-    handle->connection = 0;
+    handle->connection = NULL;
     Ns_MutexLock(&dbLock);
-    hPtr = Tcl_FindHashEntry(&dbTable, (void *) conn);
+    hPtr = Tcl_FindHashEntry(&dbTable, (void *)handle);
     if (hPtr != NULL) {
         Tcl_DeleteHashEntry(hPtr);
     }
@@ -630,7 +788,7 @@ static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr)
     if (likely(conn->txn != NULL)) {
         *txnPtr = conn->txn;
     } else {
-        rc = mdb_txn_begin(dbEnv, NULL, 0, txnPtr);
+        rc = mdb_txn_begin(conn->env, NULL, 0, txnPtr);
     }
     return rc;
 }
@@ -948,13 +1106,12 @@ static int DbExec(Ns_DbHandle *handle, char *query)
 
     if (strncasecmp(query, "TRUNCATE", 8) == 0) {
 #ifdef LMDB
-        int rc;
-        NS_DB_TXN  *txn;
+        NS_DB_TXN *txn;
 
-        rc = mdb_txn_begin(dbEnv, NULL, 0, &txn);
-        if (rc == 0) {
+        conn->status = GetTempTxn(conn, &txn);
+        if (conn->status == 0) {
             conn->status = mdb_drop(txn, conn->dbi, 0);
-            mdb_txn_commit(txn);
+            CleanTempTxn(conn, txn);
         }
 #else
         u_int32_t count;
@@ -964,7 +1121,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             return NS_DML;
         }
 
-        NS_DB_ENV_ERR(dbEnv, conn->status, "DB->truncate");
+        NS_DB_ENV_ERR(conn->env, conn->status, "DB->truncate");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
     }
@@ -981,7 +1138,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         if (conn->status == 0) {
             return NS_DML;
         }
-        NS_DB_ENV_ERR(dbEnv, conn->status, "DB->compact");
+        NS_DB_ENV_ERR(conn->env, conn->status, "DB->compact");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
 #endif
@@ -990,7 +1147,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
     if (strncasecmp(query, "BEGIN", 5) == 0) {
         conn->status = 0;
         if (conn->txn == NULL) {
-            conn->status = NS_DB_ENV_TXN_BEGIN(dbEnv, &conn->txn);
+            conn->status = NS_DB_ENV_TXN_BEGIN(conn->env, &conn->txn);
             if (conn->status != 0) {
                 conn->txn = NULL;
             }
@@ -999,7 +1156,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
             conn->explicitTxn = NS_TRUE;
             return NS_DML;
         }
-        NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_begin");
+        NS_DB_ENV_ERR(conn->env, conn->status, "NS_DB_ENV->txn_begin");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
     }
@@ -1014,7 +1171,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         if (conn->status == 0) {
             return NS_DML;
         }
-        NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_commit");
+        NS_DB_ENV_ERR(conn->env, conn->status, "NS_DB_ENV->txn_commit");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
     }
@@ -1029,7 +1186,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         if (conn->status == 0) {
             return NS_DML;
         }
-        NS_DB_ENV_ERR(dbEnv, conn->status, "NS_DB_ENV->txn_abort");
+        NS_DB_ENV_ERR(conn->env, conn->status, "NS_DB_ENV->txn_abort");
         Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
         return NS_ERROR;
     }
@@ -1092,7 +1249,11 @@ static int DbExec(Ns_DbHandle *handle, char *query)
          */
         if (conn->txn == NULL) {
             Ns_Log(BdbDebug, "... CURSOR allocating txn");
-            conn->status = mdb_txn_begin(dbEnv, NULL, 0, &conn->txn);
+            conn->status = mdb_txn_begin(conn->env, NULL, 0, &conn->txn);
+            if (conn->status != 0) {
+                Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+                return NS_ERROR;
+            }
         }
 #endif
         conn->status = NS_DB_DBI_CURSOR_OPEN(conn->txn, conn->dbi, &conn->cursor);
