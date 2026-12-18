@@ -61,25 +61,38 @@ ns_section  ns/db/drivers {
     ns_param lmdb  nsdblmdb.so
 }
 
+ns_section  ns/db/driver/lmdb {
+    ns_param home        /var/lib/naviserver/lmdb
+    ns_param delimiter   "\n"
+    ns_param mapsize     1GB
+    ns_param maxreaders  126
+    ns_param maxdbs      0
+    ns_param debug       false
+}
+
 ns_section  ns/db/pools {
-    ns_param lmdb "LMDB (Lightning Memory-Mapped Database Manager)"
+    ns_param lmdb "LMDB key/value pool"
 }
 
 ns_section  ns/db/pool/lmdb {
     ns_param driver      lmdb
-
-    ns_param home        /tmp
-    ns_param delimiter   "\n"
-    ns_param envflags    "nolock"
-    ns_param debug        false
+    ns_param connections 1
 }
 ```
+
+Pools that select the same driver share its LMDB environment. Environment
+settings belong in `ns/db/driver/<driver-name>`. For each omitted setting,
+the driver checks the legacy `ns/db/pool/<driver-name>` section. The module
+currently opens one LMDB environment per process.
 
 | Parameter | Description |
 | --- | --- |
 | `home` | Home directory for the database environment. |
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
-| `envflags` | Environment flags: `nolock` disables locking. |
+| `mapsize` | Maximum size of the environment's memory map. Defaults to `1GB` of virtual address space. The file grows as data is added. Use `0` for the LMDB library default. |
+| `maxreaders` | Maximum concurrent readers. An omitted or zero value uses the LMDB default. |
+| `maxdbs` | Maximum named databases. An omitted or zero value uses the LMDB default. |
+| `envflags` | Locking is enabled by default. `nolock` disables it and requires the application to provide its own concurrency control. |
 | `debug` | Displays debugging messages in the log. |
 
 ## Sample configuration for Berkeley DB
@@ -93,9 +106,7 @@ ns_section  ns/db/pools {
     ns_param bdb "Berkeley DB"
 }
 
-ns_section  ns/db/pool/bdb {
-    ns_param driver      bdb
-    ns_param datasource  btree:/tmp/bdb.db
+ns_section  ns/db/driver/bdb {
     ns_param home        /tmp
     ns_param delimiter   "\n"
     ns_param dbflags     "dup"
@@ -107,7 +118,16 @@ ns_section  ns/db/pool/bdb {
     ns_param dbsync       true
     ns_param debug        false
 }
+
+ns_section  ns/db/pool/bdb {
+    ns_param driver      bdb
+    ns_param datasource  btree:/tmp/bdb.db
+}
 ```
+
+The pool's `datasource` selects its database file. The driver section controls
+the shared environment and the driver's defaults. The legacy same-named
+pool section supplies settings omitted from the driver section.
 
 | Parameter | Description |
 | --- | --- |

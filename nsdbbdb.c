@@ -216,10 +216,37 @@ Ns_ModuleGetInfo(Ns_ModuleInfo *infoPtr)
 }
 #endif
 
-NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
+/*
+ *----------------------------------------------------------------------
+ *
+ * DriverConfigSection --
+ *
+ *      Choose the driver section for a setting, falling back to the
+ *      legacy pool section when the setting is absent.
+ *
+ * Results:
+ *      Configuration section name.
+ *
+ * Side effects:
+ *      None.
+ *
+ *----------------------------------------------------------------------
+ */
+static const char *
+DriverConfigSection(const char *driverPath, const char *legacyPath, const char *key)
+{
+    if (driverPath == NULL || *driverPath == '\0') {
+        return legacyPath;
+    }
+    return Ns_ConfigGetValue(driverPath, key) == NULL
+        && Ns_ConfigGetValue(legacyPath, key) != NULL ? legacyPath : driverPath;
+}
+
+NS_EXPORT Ns_ReturnCode
+Ns_DbDriverInit(const char *driverName, const char *configPath)
 {
     int         rc;
-    const char *str;
+    const char *str, *legacyPath, *envOperation = "environment open";
     Tcl_DString ds;
 
     if (dbEnv != NULL) {
@@ -228,7 +255,7 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     }
 
     Ns_Log(Notice, "loading module %s version %s using %s",
-           hModule,
+           driverName,
 #ifdef NS_MODULE_TAG
            MODULE_VERSION " (" NS_MODULE_TAG ")",
 #else
@@ -245,8 +272,8 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     Ns_MutexInit(&dbLock);
     BdbDebug = Ns_CreateLogSeverity("Debug(bdb)");
 
-    if (Ns_DbRegisterDriver(hModule, dbProcs) != NS_OK) {
-        Ns_Log(Error, "nsdbbdb: could not register the %s/%s driver", dbName, hModule);
+    if (Ns_DbRegisterDriver(driverName, dbProcs) != NS_OK) {
+        Ns_Log(Error, "nsdbbdb: could not register the %s/%s driver", dbName, driverName);
         return NS_ERROR;
     }
 
@@ -257,12 +284,12 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     }
 
     Tcl_DStringInit(&ds);
-    configPath = Ns_ConfigGetPath(0, 0, "db", "pool", hModule, (char *)0L);
-    dbDelimiter = Ns_ConfigGetValue(configPath, "delimiter");
-    if (dbDelimiter == NULL) {
+    legacyPath = Ns_ConfigGetPath(0, 0, "db", "pool", driverName, (char *)0L);
+    dbDelimiter = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "delimiter"), "delimiter");
+    if (dbDelimiter == NULL || *dbDelimiter == '\0') {
         dbDelimiter = "\n";
     }
-    if ((dbHome = Ns_ConfigGetValue(configPath, "home"))) {
+    if ((dbHome = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "home"), "home"))) {
         Tcl_DStringAppend(&ds, dbHome, TCL_INDEX_NONE);
     }
     if (ds.length == 0) {
@@ -270,13 +297,13 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     }
     dbHome = ns_strdup(ds.string);
 #ifndef LMDB
-    Ns_ConfigGetInt(configPath, "pagesize", (int *)&dbPageSize);
-    Ns_ConfigGetInt(configPath, "cachesize", (int *)&dbCacheSize);
-    Ns_ConfigGetInt(configPath, "hfactor", (int *)&dbHFactor);
-    Ns_ConfigGetInt(configPath, "btminkey", (int *)&dbBtMinKey);
-    Ns_ConfigGetBool(configPath, "dbsync", (bool *)&dbSync);
+    Ns_ConfigGetInt(DriverConfigSection(configPath, legacyPath, "pagesize"), "pagesize", (int *)&dbPageSize);
+    Ns_ConfigGetInt(DriverConfigSection(configPath, legacyPath, "cachesize"), "cachesize", (int *)&dbCacheSize);
+    Ns_ConfigGetInt(DriverConfigSection(configPath, legacyPath, "hfactor"), "hfactor", (int *)&dbHFactor);
+    Ns_ConfigGetInt(DriverConfigSection(configPath, legacyPath, "btminkey"), "btminkey", (int *)&dbBtMinKey);
+    Ns_ConfigGetBool(DriverConfigSection(configPath, legacyPath, "dbsync"), "dbsync", &dbSync);
 #endif
-    Ns_ConfigGetBool(configPath, "debug", (bool *)&dbDebug);
+    Ns_ConfigGetBool(DriverConfigSection(configPath, legacyPath, "debug"), "debug", &dbDebug);
 
     if (dbDebug) {
         Ns_LogSeveritySetEnabled(BdbDebug, NS_TRUE);
@@ -285,7 +312,7 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     /*
      * DB flags
      */
-    str = Ns_ConfigGetValue(configPath, "dbflags");
+    str = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "dbflags"), "dbflags");
     if (str == NULL) {
         str = "";
     }
@@ -307,17 +334,19 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     /*
      *  Environment flags
      */
-    str = Ns_ConfigGetValue(configPath, "envflags");
+    str = Ns_ConfigGetValue(DriverConfigSection(configPath, legacyPath, "envflags"), "envflags");
     if (str == NULL) {
         str = "";
     }
-    if (!strstr(str, "nolock")) {
 #ifdef LMDB
+    if (strstr(str, "nolock") != NULL) {
         dbEnvFlags |= MDB_NOLOCK;
-#else
-        dbEnvFlags |= DB_INIT_LOCK;
-#endif
     }
+#else
+    if (strstr(str, "nolock") == NULL) {
+        dbEnvFlags |= DB_INIT_LOCK;
+    }
+#endif
     if (strstr(str, "nolog") != NULL) {
 #ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'nolog'");
@@ -348,6 +377,28 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     }
 
 #ifdef LMDB
+    {
+        Tcl_WideInt maxMapSize = sizeof(size_t) > 4u ? LLONG_MAX : (Tcl_WideInt)UINT32_MAX;
+        Tcl_WideInt mapSize = Ns_ConfigMemUnitRange(DriverConfigSection(configPath, legacyPath, "mapsize"),
+                                                   "mapsize", "1GB", (Tcl_WideInt)1 << 30, 0, maxMapSize);
+        int maxReaders = Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxreaders"),
+                                           "maxreaders", 0, 0, INT_MAX);
+        int maxDbs = Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxdbs"),
+                                       "maxdbs", 0, 0, INT_MAX);
+
+        if (mapSize > 0) {
+            envOperation = "mdb_env_set_mapsize";
+            rc = mdb_env_set_mapsize(dbEnv, (size_t)mapSize);
+        }
+        if (rc == 0 && maxReaders > 0) {
+            envOperation = "mdb_env_set_maxreaders";
+            rc = mdb_env_set_maxreaders(dbEnv, (unsigned int)maxReaders);
+        }
+        if (rc == 0 && maxDbs > 0) {
+            envOperation = "mdb_env_set_maxdbs";
+            rc = mdb_env_set_maxdbs(dbEnv, (MDB_dbi)maxDbs);
+        }
+    }
 #else
     if (dbCacheSize) {
         dbEnv->set_cachesize(dbEnv, 0, dbCacheSize, 0);
@@ -358,10 +409,13 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
     dbEnv->set_alloc(dbEnv, ns_malloc, ns_realloc, ns_free);
 #endif
 
-    mkdir(dbHome, 0777);
-
-    if ((rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags)) != 0) {
-        NS_DB_ENV_ERR(dbEnv, rc, "environment open");
+    if (rc == 0) {
+        envOperation = "environment open";
+        mkdir(dbHome, 0777);
+        rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags);
+    }
+    if (rc != 0) {
+        NS_DB_ENV_ERR(dbEnv, rc, envOperation);
         NS_DB_ENV_CLOSE(dbEnv);
         Tcl_DStringFree(&ds);
         dbEnv = NULL;
@@ -1235,7 +1289,7 @@ static void ResetStatement(Ns_DbHandle *handle, bool all)
         /* keep the BEGIN transaction */
     } else if (conn->txn != NULL) {
         Ns_Log(BdbDebug, "... DbCancel aborts transaction %p", (void*)conn->txn);
-        NS_DB_ENV_TXN_ABORT(conn->txn);
+        (void)NS_DB_ENV_TXN_ABORT(conn->txn);
         conn->txn = NULL;
         conn->explicitTxn = NS_FALSE;
     }
@@ -1302,7 +1356,8 @@ static int DbCmd(ClientData UNUSED(dummy), Tcl_Interp *interp, int argc, const c
 }
 
 
-static Ns_ReturnCode DbInterpInit(Tcl_Interp *interp, const void *arg)
+static int
+DbInterpInit(Tcl_Interp *interp, const void *arg)
 {
     Tcl_CreateCommand(interp, "ns_berkeleydb", DbCmd, (void*)arg, NULL);
     return NS_OK;
