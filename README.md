@@ -169,6 +169,20 @@ pool section supplies settings omitted from the driver section.
 | `dbsync` | If true, every flush calls `db->sync` to flush pages to disk. |
 | `debug` | Displays debugging messages in the log. |
 
+## Version information
+
+On NaviServer 5 and later, `ns_db info $handle` includes numeric
+`clientversion` and `serverversion` values for comparisons within the same
+backend, plus `clientversionstring` and `serverversionstring` for display.
+The numeric fields retain their existing encodings; do not compare numbers
+across different database engines. Consumers should prefer the string fields
+for display and fall back to the numeric fields for older drivers.
+
+LMDB and Berkeley DB are embedded engines, so their client and server
+versions are identical. Numeric values use
+`major * 1000000 + minor * 1000 + patch`; for example, LMDB 0.9.31 reports
+`9031` and the display string `0.9.31`.
+
 ## Using the driver with ns_db
 
 The syntax is `ns_db subcommand handle ?options? query`: the subcommand

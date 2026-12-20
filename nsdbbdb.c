@@ -687,7 +687,8 @@ static const char *DbDbType(void)
  *
  * Results:
  *      A new Tcl dictionary containing clientversion and serverversion,
- *      encoded as major * 1000000 + minor * 1000 + patch.
+ *      encoded as major * 1000000 + minor * 1000 + patch, and dotted
+ *      clientversionstring and serverversionstring values for display.
  *
  * Side effects:
  *      Allocates the dictionary and its entries.
@@ -712,6 +713,12 @@ DbVersionInfo(Ns_DbHandle *UNUSED(handle))
     Tcl_DictObjPut(NULL, dictObj,
                   Tcl_NewStringObj("serverversion", 13),
                   Tcl_NewIntObj(version));
+    Tcl_DictObjPut(NULL, dictObj,
+                  Tcl_NewStringObj("clientversionstring", 19),
+                  Tcl_ObjPrintf("%d.%d.%d", major, minor, patch));
+    Tcl_DictObjPut(NULL, dictObj,
+                  Tcl_NewStringObj("serverversionstring", 19),
+                  Tcl_ObjPrintf("%d.%d.%d", major, minor, patch));
     return dictObj;
 }
 #endif
