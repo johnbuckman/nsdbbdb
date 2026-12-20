@@ -18,7 +18,7 @@
 #include "ns.h"
 #include "nsdb.h"
 
-#define MODULE_VERSION "0.5"
+#define MODULE_VERSION "0.6"
 
 #ifdef LMDB
 # include "lmdb.h"

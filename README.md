@@ -1,6 +1,6 @@
 # LMDB and Berkeley DB database driver for NaviServer
 
-Release 0.5
+Release 0.6
 
 This module provides embedded key/value storage for NaviServer, with support
 for LMDB (Lightning Memory-Mapped Database) and Berkeley DB. Applications
