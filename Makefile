@@ -38,8 +38,8 @@ MODLIBS  += -lnsdb
 include  $(NAVISERVER)/include/Makefile.module
 
 #
-# Regression tests (LMDB build): start nsd from NAVISERVER with the freshly
-# built driver. MDB_STAT is the mdb_stat tool of the LMDB distribution.
+# Regression tests: start nsd from NAVISERVER with the freshly built
+# driver. LMDB tests also use the mdb_stat tool of the LMDB distribution.
 # TIMEOUT_PROG is GNU timeout; when empty, the tests look for timeout and
 # then gtimeout (Homebrew coreutils on macOS).
 #
@@ -52,7 +52,7 @@ test: all
 ifdef LMDB
 	TIMEOUT_PROG='$(TIMEOUT_PROG)' $(TCLSH_PROG) tests/lmdb-readtxn.tcl $(NAVISERVER)/bin/nsd ./$(MOD) $(MDB_STAT)
 else
-	@echo "the regression tests need the LMDB build: make test LMDB=1 ..."
+	TIMEOUT_PROG='$(TIMEOUT_PROG)' $(TCLSH_PROG) tests/bdb-cursors.tcl $(NAVISERVER)/bin/nsd ./$(MOD)
 endif
 
 .PHONY: help

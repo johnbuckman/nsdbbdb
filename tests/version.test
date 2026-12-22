@@ -1,0 +1,20 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Run with NaviServer and a configured disposable LMDB or Berkeley DB pool.
+# Set versionPool to its name before sourcing this file.
+package require tcltest 2.2
+namespace import ::tcltest::test
+test db-version-info {embedded runtime strings match the retained numeric encoding} -body {
+    ns_db withhandle -pool $versionPool db {
+        set info [ns_db info $db]
+        set display [dict get $info clientversionstring]
+        lassign [split $display .] major minor patch
+        set expected [expr {$major * 1000000 + $minor * 1000 + $patch}]
+        list [regexp {^[0-9]+\.[0-9]+\.[0-9]+$} $display] \
+             [expr {[dict get $info clientversion] == $expected}] \
+             [expr {[dict get $info serverversion] == $expected}] \
+             [expr {[dict get $info serverversionstring] eq $display}]
+    }
+} -result {1 1 1 1}

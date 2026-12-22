@@ -926,8 +926,17 @@ static int BeginRead(dbConn *UNUSED(conn), NS_DB_TXN **txnPtr)
     *txnPtr = NULL;
     return 0;
 }
-static void EndRead(dbConn *UNUSED(conn))
+static void EndRead(dbConn *conn)
 {
+    /*
+     * A finished Berkeley DB cursor can still hold locks and prevent
+     * writes through another handle. Close it even if the caller keeps
+     * this handle checked out.
+     */
+    if (conn->cursor != NULL) {
+        NS_DB_DBI_CURSOR_CLOSE(conn->cursor);
+        conn->cursor = NULL;
+    }
 }
 #endif
 
