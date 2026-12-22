@@ -77,9 +77,9 @@
 # define NS_DB_ENV_TXN_BEGIN(dbEnv,txn)   (dbEnv)->txn_begin((dbEnv), NULL, (txn), 0)
 # define NS_DB_ENV_TXN_COMMIT(txn)        (txn)->commit((txn), 0)
 # define NS_DB_ENV_TXN_ABORT(txn)         (txn)->abort((txn))
-# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), DB_READ_UNCOMMITTED)
+# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), dbReadFlags)
 # define NS_DB_DBI_CURSOR_CLOSE(c)        (c)->c_close((c))
-# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), DB_READ_UNCOMMITTED)
+# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), dbReadFlags)
 # define NS_DB_CURSOR_GET(c,k,d,flags)    (c)->c_get(c, (k), (d), (flags))
 # define NS_DB_ENV_ERR(dbEnv,rc,command)  (dbEnv)->err((dbEnv), (rc), (command))
 # define NS_DB_ERR0(db,rc,data)           (db)->err((db), (rc), "%s", (data))
@@ -196,7 +196,8 @@ static Tcl_HashTable lmdbEnvironments;
 #else
 static NS_DB_ENV *dbEnv = NULL;
 static const char *dbName = "BerkeleyDB";
-static unsigned int dbDbFlags = DB_READ_UNCOMMITTED;
+static unsigned int dbSetFlags = 0u;
+static unsigned int dbReadFlags = DB_READ_UNCOMMITTED;
 static unsigned int dbEnvFlags = DB_CREATE | DB_THREAD | DB_INIT_MPOOL | DB_READ_UNCOMMITTED;
 static unsigned int dbHFactor = 0;
 static unsigned int dbBtMinKey = 0;
@@ -338,14 +339,14 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
 #ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring DB flag 'dup'");
 #else
-        dbDbFlags |= DB_DUP;
+        dbSetFlags |= DB_DUP;
 #endif
     }
     if (strstr(str, "onlycommitted") != NULL) {
 #ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring DB flag 'onlycommitted'");
 #else
-        dbDbFlags &= ~(unsigned int)DB_READ_UNCOMMITTED;
+        dbReadFlags = 0u;
 #endif
     }
 
@@ -395,6 +396,8 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
 #ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'onlycommitted'");
 #else
+        /* Honor the legacy spelling without changing its environment flags. */
+        dbReadFlags = 0u;
         dbEnvFlags &= ~(unsigned int)DB_READ_UNCOMMITTED;
 #endif
     }
@@ -779,13 +782,19 @@ static int DbOpenDb(Ns_DbHandle *handle)
             dbi->set_h_ffactor(dbi, dbHFactor);
         }
     }
-    if (dbDbFlags) {
-        dbi->set_flags(dbi, dbDbFlags);
+    if (dbSetFlags != 0u) {
+        rc = dbi->set_flags(dbi, dbSetFlags);
+        if (rc != 0) {
+            NS_DB_ERR0(dbi, rc, "DB->set_flags");
+            dbi->close(dbi, 0);
+            return NS_ERROR;
+        }
     }
     if (dbPageSize) {
         dbi->set_pagesize(dbi, dbPageSize);
     }
-    if ((rc = dbi->open(dbi, 0, dbpath, 0, dbtype, DB_CREATE | DB_THREAD, 0664)) != 0) {
+    /* DB_READ_UNCOMMITTED belongs to open and to the read operations. */
+    if ((rc = dbi->open(dbi, 0, dbpath, 0, dbtype, DB_CREATE | DB_THREAD | dbReadFlags, 0664)) != 0) {
         NS_DB_ERR1(dbi, rc, "%s: open", handle->datasource);
         dbi->close(dbi, 0);
         return NS_ERROR;
