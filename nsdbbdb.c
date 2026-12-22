@@ -161,6 +161,7 @@ typedef struct _dbConn {
     NS_DB_VAL key;
     NS_DB_VAL data;
 #ifdef LMDB
+    NS_DB_TXN *readTxn;   /* read-only transaction of the current statement */
     void *getResult;      /* owned copy when a temporary GET transaction ends */
     unsigned int key_flags;
     unsigned int data_flags;
@@ -169,8 +170,12 @@ typedef struct _dbConn {
     bool explicitTxn;     /* txn was opened by BEGIN and survives until COMMIT/ABORT */
 } dbConn;
 
+#ifdef LMDB
 static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr);
 static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn);
+#endif
+static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr);
+static void EndRead(dbConn *conn);
 
 static const char *dbHome = NULL;
 static const char *dbDelimiter = "\n";
@@ -477,7 +482,12 @@ OpenLmdbEnvironment(const char *path, LmdbEnvironment *environment)
         rc = mdb_env_set_maxdbs(env, lmdbMaxDbs);
     }
     if (rc == 0) {
-        rc = mdb_env_open(env, path, dbEnvFlags, 0664);
+        /*
+         * MDB_NOTLS: a read transaction belongs to its handle, not to the
+         * thread. Pooled handles move between threads, and one thread can
+         * read on several handles of the same environment at once.
+         */
+        rc = mdb_env_open(env, path, dbEnvFlags | MDB_NOTLS, 0664);
     }
     if (rc == 0) {
         rc = mdb_txn_begin(env, NULL, MDB_RDONLY, &txn);
@@ -871,12 +881,52 @@ static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
         conn->cursor = NULL;
     }
 }
-#else
-static int GetTempTxn(dbConn *UNUSED(conn), NS_DB_TXN **UNUSED(txnPtr))
+
+/*
+ * Reads (GET, CHECK, CURSOR) use a read-only transaction, so they neither
+ * wait for the writer lock nor make writers wait. Inside BEGIN ... COMMIT
+ * they use the write transaction instead and see its changes.
+ */
+static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr)
 {
+    int rc = 0;
+
+    if (conn->txn != NULL) {
+        *txnPtr = conn->txn;
+    } else {
+        rc = mdb_txn_begin(conn->env, NULL, MDB_RDONLY, &conn->readTxn);
+        if (rc != 0) {
+            conn->readTxn = NULL;
+        }
+        *txnPtr = conn->readTxn;
+    }
+    return rc;
+}
+
+/*
+ * End the statement's read-only transaction, so that the handle holds no
+ * snapshot while the caller keeps it. A read snapshot prevents LMDB from
+ * reusing pages freed by later writes. A transaction opened by BEGIN is
+ * not affected.
+ */
+static void EndRead(dbConn *conn)
+{
+    if (conn->readTxn != NULL) {
+        if (conn->cursor != NULL) {
+            mdb_cursor_close(conn->cursor);
+            conn->cursor = NULL;
+        }
+        mdb_txn_abort(conn->readTxn);
+        conn->readTxn = NULL;
+    }
+}
+#else
+static int BeginRead(dbConn *UNUSED(conn), NS_DB_TXN **txnPtr)
+{
+    *txnPtr = NULL;
     return 0;
 }
-static void CleanTempTxn(dbConn *UNUSED(conn), NS_DB_TXN *UNUSED(txn))
+static void EndRead(dbConn *UNUSED(conn))
 {
 }
 #endif
@@ -900,7 +950,7 @@ DbGet(Ns_DbHandle *handle, char *key)
 #ifndef LMDB
     NS_DB_VAL_FLAGS(conn->data) = NS_DB_DBT_MALLOC;
 #endif
-    conn->status = GetTempTxn(conn, &txn);
+    conn->status = BeginRead(conn, &txn);
     if (conn->status == 0) {
         conn->status = NS_DB_DBI_GET(txn, conn->dbi, &dbKey, &conn->data);
 #ifdef LMDB
@@ -912,7 +962,7 @@ DbGet(Ns_DbHandle *handle, char *key)
             NS_DB_VAL_DATA(conn->data) = conn->getResult;
         }
 #endif
-        CleanTempTxn(conn, txn);
+        EndRead(conn);
     }
 
     if (conn->status == 0 || conn->status == NS_DB_NOTFOUND) {
@@ -1138,13 +1188,19 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         conn->cmd = DB_CHECK;
         NS_DB_VAL_DATA(conn->key) = query + 6;
         NS_DB_VAL_SIZE(conn->key) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->key))) + 1;
-        conn->status = GetTempTxn(conn, &tempTxn);
+        conn->status = BeginRead(conn, &tempTxn);
+        if (conn->status != 0) {
+            NS_DB_ENV_ERR(conn->env, conn->status, "NS_DB_ENV->txn_begin");
+            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            return NS_ERROR;
+        }
         conn->status = NS_DB_DBI_CURSOR_OPEN(tempTxn, conn->dbi, &conn->cursor);
 
         if (conn->status != 0) {
             NS_DB_ERR0(conn->dbi, conn->status, "DB->cursor");
             Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-            CleanTempTxn(conn, tempTxn);
+            conn->cursor = NULL;
+            EndRead(conn);
             return NS_ERROR;
         }
         Ns_Log(BdbDebug, "... cursor get key '%s' len %ld",
@@ -1159,12 +1215,13 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         case NS_DB_NOTFOUND:
             Ns_Log(BdbDebug, "... cursor get %p rc %d return ROWS", (void*)conn->cursor, conn->status);
             handle->fetchingRows = NS_TRUE;
-            CleanTempTxn(conn, tempTxn);
+            /* The result is only the status; the snapshot is not needed. */
+            EndRead(conn);
             return NS_ROWS;
         default:
             NS_DB_ERR0(conn->dbi, conn->status, "DB->get");
             Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-            CleanTempTxn(conn, tempTxn);
+            EndRead(conn);
             return NS_ERROR;
         }
     }
@@ -1306,25 +1363,23 @@ static int DbExec(Ns_DbHandle *handle, char *query)
 
         conn->cmd = DB_SELECT;
         conn->count = 0;
-#ifdef LMDB
         /*
-         * Do not use the usual tmpTxn, but allocate a transaction for the
-         * cursor in the connection data. This txn is managed on the usual
-         * cleanup.
+         * The rows come from one snapshot. Its read-only transaction stays
+         * open while rows are fetched and ends at the end of the result,
+         * on a read error, or when the statement is reset.
          */
-        if (conn->txn == NULL) {
-            Ns_Log(BdbDebug, "... CURSOR allocating txn");
-            conn->status = mdb_txn_begin(conn->env, NULL, 0, &conn->txn);
-            if (conn->status != 0) {
-                Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
-                return NS_ERROR;
-            }
+        conn->status = BeginRead(conn, &tempTxn);
+        if (conn->status != 0) {
+            NS_DB_ENV_ERR(conn->env, conn->status, "NS_DB_ENV->txn_begin");
+            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            return NS_ERROR;
         }
-#endif
-        conn->status = NS_DB_DBI_CURSOR_OPEN(conn->txn, conn->dbi, &conn->cursor);
+        conn->status = NS_DB_DBI_CURSOR_OPEN(tempTxn, conn->dbi, &conn->cursor);
         if (conn->status != 0) {
             NS_DB_ERR0(conn->dbi, conn->status, "DB->cursor");
             Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            conn->cursor = NULL;
+            EndRead(conn);
             return NS_ERROR;
         }
 
@@ -1352,12 +1407,17 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         }
         switch (conn->status) {
         case 0:
+            handle->fetchingRows = NS_TRUE;
+            return NS_ROWS;
         case NS_DB_NOTFOUND:
+            /* Empty result: the snapshot is not needed. */
+            EndRead(conn);
             handle->fetchingRows = NS_TRUE;
             return NS_ROWS;
         default:
             NS_DB_ERR0(conn->dbi, conn->status, "DB->c_get");
             Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            EndRead(conn);
             return NS_ERROR;
         }
     }
@@ -1367,7 +1427,6 @@ static int DbExec(Ns_DbHandle *handle, char *query)
 
 static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row)
 {
-    int rc = 0;
     dbConn *conn = handle->connection;
 
     Ns_Log(BdbDebug, "getrow: cmd %d status %d", conn->cmd, conn->status);
@@ -1380,6 +1439,7 @@ static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row)
 
     if (conn->status == NS_DB_NOTFOUND) {
         Ns_Log(BdbDebug, "getrow: NS_END_DATA");
+        EndRead(conn);
         handle->statement = 0;
         handle->fetchingRows = NS_FALSE;
         return NS_END_DATA;
@@ -1430,12 +1490,15 @@ static int DbGetRow(Ns_DbHandle *handle, Ns_Set *row)
             return NS_OK;
 
         case NS_DB_NOTFOUND:
+            /* End of the result: end its snapshot. */
+            EndRead(conn);
             handle->fetchingRows = NS_FALSE;
             return NS_END_DATA;
 
         default:
-            NS_DB_ERR0(conn->dbi, rc, "DB->c_get");
-            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(rc));
+            NS_DB_ERR0(conn->dbi, conn->status, "DB->c_get");
+            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            EndRead(conn);
             handle->fetchingRows = NS_FALSE;
             return NS_ERROR;
         }
@@ -1511,6 +1574,7 @@ static void ResetStatement(Ns_DbHandle *handle, bool all)
         NS_DB_DBI_CURSOR_CLOSE(conn->cursor);
         conn->cursor = NULL;
     }
+    EndRead(conn);
     if (conn->txn != NULL && conn->explicitTxn && !all) {
         /* keep the BEGIN transaction */
     } else if (conn->txn != NULL) {

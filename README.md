@@ -207,6 +207,16 @@ The query is one of this driver's key/value commands, rather than SQL.
 value as its first and second fields. Read or copy the results before releasing the handle. Free the
 independent `ns_set` returned by `1row` or `0or1row` when finished.
 
+With LMDB, `GET`, `CHECK`, and `CURSOR` read from a read-only snapshot:
+reads do not wait for writers, and writers do not wait for reads.
+`GET` and `CHECK` end their snapshot before returning. A `CURSOR` result
+keeps its snapshot until it has been read to the end, is flushed with
+`ns_db flush`, or the next command runs on the handle. While a snapshot
+is held, LMDB cannot reuse pages freed by later writes, so read results
+to the end or flush them, especially on handles kept for a long time.
+Inside `BEGIN` ... `COMMIT`, reads use that transaction and see its
+uncommitted changes.
+
 ### Scoped handle example
 
 On NaviServer builds providing `withhandle` and the shared bind API, this
