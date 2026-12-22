@@ -9,7 +9,10 @@
 # script prints. A case that blocks (a read waiting for the writer lock) is
 # stopped after a timeout and reported as "TIMEOUT". mdb_stat (from the
 # LMDB distribution) is used to inspect the reader table; it is looked up
-# on PATH when not given. Exits 0 when every case passes.
+# on PATH when not given. The timeout is applied with GNU timeout, looked up
+# as "timeout" and then "gtimeout" (the name Homebrew's coreutils use on
+# macOS); set the environment variable TIMEOUT_PROG to use another one.
+# Exits 0 when every case passes.
 #
 
 if {[llength $argv] ni {2 3}} {
@@ -27,6 +30,26 @@ if {$found eq ""} {
     exit 2
 }
 set mdbstat [file normalize [lindex $found 0]]
+if {[info exists env(TIMEOUT_PROG)] && $env(TIMEOUT_PROG) ne ""} {
+    set timeoutprog [lindex [auto_execok $env(TIMEOUT_PROG)] 0]
+    if {$timeoutprog eq ""} {
+        puts stderr "TIMEOUT_PROG $env(TIMEOUT_PROG) not found"
+        exit 2
+    }
+} else {
+    set timeoutprog ""
+    foreach name {timeout gtimeout} {
+        set timeoutprog [lindex [auto_execok $name] 0]
+        if {$timeoutprog ne ""} {
+            break
+        }
+    }
+    if {$timeoutprog eq ""} {
+        puts stderr "neither timeout nor gtimeout found; install GNU coreutils\
+            (on macOS: brew install coreutils) or set TIMEOUT_PROG"
+        exit 2
+    }
+}
 set root [file normalize [file join [pwd] tests-tmp-[pid]]]
 file mkdir $root
 set failures 0
@@ -67,10 +90,10 @@ proc config {dir} {
 # (nsd's own log lines go to the same stream and are dropped).
 #
 proc run {dir script} {
-    global nsd timeout helpers
+    global nsd timeout timeoutprog helpers
     set cfg [config $dir]
     set in "proc out {s} {puts R:\$s}\n$helpers\n$script\nns_shutdown\n"
-    set rc [catch {exec timeout $timeout $nsd -c -d -t $cfg << $in 2>@1} output options]
+    set rc [catch {exec $timeoutprog $timeout $nsd -c -d -t $cfg << $in 2>@1} output options]
     if {$rc && [lindex [dict get $options -errorcode] 0] eq "CHILDSTATUS"
         && [lindex [dict get $options -errorcode] 2] == 124} {
         return TIMEOUT
